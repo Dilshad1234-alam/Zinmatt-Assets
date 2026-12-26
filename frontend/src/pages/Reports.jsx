@@ -21,6 +21,7 @@ import {
 import {
   getEmployeeAllottedCount,
   getPendingAndDamageNotes,
+  isStockPlaceholderRecord,
   splitEmployeeNameAndTag,
 } from '../data/employeeAllotmentsData';
 import { formatINR, getInitials, toUpperClean } from '../utils/formatters';
@@ -41,6 +42,11 @@ export default function Reports({
   onSelectOffice,
   onInspectEmployee,
 }) {
+  const staffEmployees = useMemo(
+    () => employees.filter((emp) => !isStockPlaceholderRecord(emp)),
+    [employees]
+  );
+
   const summary = useMemo(() => {
     const trackedValue = assets.reduce(
       (sum, a) => sum + (Number(a.cost) || 0),
@@ -66,14 +72,14 @@ export default function Reports({
       trackedValue,
       purchasesValue,
       totalInventoryValue,
-      employeeCount: employees.length,
+      employeeCount: staffEmployees.length,
       categoryCount: masterAssets.length || uniqueTrackedCategories,
       maintenanceCount: maintenance.length,
     };
-  }, [assets, masterAssets, employees, maintenance, purchases]);
+  }, [assets, masterAssets, staffEmployees, maintenance, purchases]);
 
   const statusBreakdown = useMemo(() => {
-    const allottedUnits = employees.reduce(
+    const allottedUnits = staffEmployees.reduce(
       (sum, emp) => sum + getEmployeeAllottedCount(emp),
       0
     );
@@ -106,10 +112,10 @@ export default function Reports({
         return { status, count, pct };
       }),
     };
-  }, [employees, masterAssets, maintenance]);
+  }, [staffEmployees, masterAssets, maintenance]);
 
   const employeeBreakdown = useMemo(() => {
-    return employees.map((emp) => {
+    return staffEmployees.map((emp) => {
       const trackedAssigned = assets.filter((a) => a.assignedTo === emp.name);
       const allottedCount = getEmployeeAllottedCount(emp);
       return {
@@ -117,7 +123,7 @@ export default function Reports({
         assetCount: allottedCount + trackedAssigned.length,
       };
     });
-  }, [employees, assets]);
+  }, [staffEmployees, assets]);
 
   const pendingNotes = useMemo(
     () => getPendingAndDamageNotes(employees),
@@ -245,7 +251,11 @@ export default function Reports({
               <button
                 key={note.id}
                 type="button"
-                onClick={() => onInspectEmployee(note.employeeId)}
+                onClick={() =>
+                  note.type === 'stock'
+                    ? onSelectOffice('stock')
+                    : onInspectEmployee(note.employeeId)
+                }
                 className={`group text-left p-3.5 rounded-xl border transition-all cursor-pointer flex items-center justify-between gap-3 ${
                   note.type === 'damage'
                     ? 'bg-rose-50/50 hover:bg-rose-50 border-rose-200'
@@ -353,7 +363,7 @@ export default function Reports({
               </p>
             </div>
             <span className="text-xs font-semibold text-slate-500 tabular-nums">
-              {employees.length} employees
+              {staffEmployees.length} employees
             </span>
           </div>
 

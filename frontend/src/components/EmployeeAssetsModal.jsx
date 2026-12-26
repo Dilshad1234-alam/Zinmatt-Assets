@@ -22,6 +22,7 @@ import {
   Sparkles,
   RotateCcw,
   CheckCircle2,
+  Copy,
 } from 'lucide-react';
 import Modal from './Modal';
 import StatusBadge from './StatusBadge';
@@ -128,6 +129,7 @@ export default function EmployeeAssetsModal({
   const [damageRemoveFromUse, setDamageRemoveFromUse] = useState(true);
 
   const [feedbackBanner, setFeedbackBanner] = useState(null);
+  const [copiedSummary, setCopiedSummary] = useState(false);
 
   useEffect(() => {
     setEditingKey(null);
@@ -136,6 +138,7 @@ export default function EmployeeAssetsModal({
     setPendingAction(null);
     setAddError('');
     setFeedbackBanner(null);
+    setCopiedSummary(false);
   }, [employee?.id]);
 
   const normalized = useMemo(
@@ -432,6 +435,83 @@ export default function EmployeeAssetsModal({
     setAddError('');
   };
 
+  const handleCopyAssetList = async () => {
+    const lines = [];
+    lines.push(
+      `EMPLOYEE: ${toUpperClean(displayName)}${tag ? ` (${toUpperClean(tag)})` : ''} (${normalized.id})`
+    );
+    if (normalized.department) {
+      lines.push(`DEPARTMENT: ${toUpperClean(normalized.department)}`);
+    }
+    if (normalized.phone) {
+      lines.push(`PHONE: ${normalized.phone}`);
+    }
+    lines.push(`STATUS: ${toUpperClean(normalized.status)}`);
+    lines.push(`TOTAL ALLOTTED ITEMS: ${totalAllottedCount}`);
+    lines.push('');
+
+    const itemLines = [];
+    for (const cat of assignedCategories) {
+      const item = normalized.assets[cat.key];
+      if (!item) continue;
+      const qty = Math.max(1, Number(item.qty) || 1);
+      const useText = item.inUse === false ? 'NOT IN USE' : 'IN USE';
+      const codeText = item.code ? ` · CODE: ${toUpperClean(item.code)}` : '';
+      itemLines.push(
+        `- ${toUpperClean(cat.label)}: ${toUpperClean(item.model)} (QTY: ${qty}${codeText} · ${useText})`
+      );
+    }
+
+    for (const item of customItems) {
+      const qty = Math.max(1, Number(item.qty) || 1);
+      const useText = item.inUse === false ? 'NOT IN USE' : 'IN USE';
+      const codeText = item.code ? ` · CODE: ${toUpperClean(item.code)}` : '';
+      itemLines.push(
+        `- ${toUpperClean(item.category)}: ${toUpperClean(item.model)} (QTY: ${qty}${codeText} · ${useText})`
+      );
+    }
+
+    for (const extra of additionalItems) {
+      itemLines.push(`- ADDITIONAL GEAR: ${toUpperClean(extra)}`);
+    }
+
+    for (const asset of individualAssets) {
+      itemLines.push(
+        `- ${toUpperClean(asset.category || 'TRACKED ASSET')}: ${toUpperClean(asset.name)} (${toUpperClean(asset.id)}${asset.serialNumber ? ` · SN: ${toUpperClean(asset.serialNumber)}` : ''})`
+      );
+    }
+
+    if (itemLines.length === 0) {
+      lines.push('NO ALLOTTED ITEMS.');
+    } else {
+      lines.push('ALLOTTED ITEMS:');
+      lines.push(...itemLines);
+    }
+
+    const summaryText = lines.join('\n');
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(summaryText);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = summaryText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedSummary(true);
+      window.setTimeout(() => setCopiedSummary(false), 2000);
+    } catch {
+      setFeedbackBanner({
+        tone: 'slate',
+        text: 'Could not access clipboard automatically.',
+      });
+    }
+  };
+
   const matchedPreviewCat = matchStandardCategory(addCategoryText);
 
   const inputClass =
@@ -464,7 +544,7 @@ export default function EmployeeAssetsModal({
                     {tag}
                   </span>
                 )}
-                <StatusBadge status={normalized.status} />
+                <StatusBadge status={normalized.status} className="uppercase" />
               </div>
               <div className="mt-1 flex items-center gap-3 text-xs text-slate-500 flex-wrap">
                 <span className="font-mono font-semibold text-slate-700">
@@ -479,7 +559,7 @@ export default function EmployeeAssetsModal({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
             <div className="px-3.5 py-2 rounded-xl bg-[#FFF7ED] border border-[#FED7AA] text-center">
               <p className="text-[10px] font-bold uppercase tracking-wider text-[#9A3412]">
                 Allotted Items
@@ -488,6 +568,28 @@ export default function EmployeeAssetsModal({
                 {totalAllottedCount}
               </p>
             </div>
+            <button
+              type="button"
+              onClick={handleCopyAssetList}
+              className={`inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-bold tracking-wide transition-colors cursor-pointer ${
+                copiedSummary
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  : 'bg-white hover:bg-slate-50 border-slate-300 text-slate-700'
+              }`}
+              title="Copy formatted asset summary for WhatsApp or email"
+            >
+              {copiedSummary ? (
+                <>
+                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                  <span>COPIED!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>COPY ASSET LIST</span>
+                </>
+              )}
+            </button>
             <button
               type="button"
               onClick={openAddForm}

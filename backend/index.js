@@ -1,8 +1,10 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
-import { connectDB, runAtomic } from './db.js';
+import { connectDB, ensureDbConnected, runAtomic } from './db.js';
 import { runSeed } from './seed.js';
 import { Employee } from './models/Employee.js';
 import { MasterAsset } from './models/MasterAsset.js';
@@ -26,27 +28,53 @@ dotenv.config({ path: new URL('../.env', import.meta.url) });
 const app = express();
 const PORT = Number(process.env.PORT) || 5000;
 
-const configuredOrigins = (
-  process.env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173'
-)
+const configuredOrigins = [
+  process.env.ALLOWED_ORIGINS || '',
+  process.env.CLIENT_ORIGIN || '',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+  process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : '',
+]
+  .join(',')
   .split(',')
   .map((o) => o.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
 app.use(
-  cors({
-    origin(origin, callback) {
-      if (!origin) return callback(null, true);
-      const cleanOrigin = origin.replace(/\/+$/, '');
-      if (
-        configuredOrigins.includes('*') ||
-        configuredOrigins.includes(cleanOrigin)
-      ) {
-        return callback(null, true);
-      }
-      return callback(new Error(`Origin ${origin} not allowed by CORS`));
-    },
-    credentials: true,
+  cors((req, callback) => {
+    const origin = req.header('Origin');
+    if (!origin) {
+      return callback(null, { origin: true, credentials: true });
+    }
+
+    const cleanOrigin = origin.replace(/\/+$/, '');
+    const forwardedHost = (req.header('x-forwarded-host') || req.header('host') || '')
+      .split(',')[0]
+      .trim();
+    const forwardedProto = (req.header('x-forwarded-proto') || 'https')
+      .split(',')[0]
+      .trim();
+
+    const isSameOrigin =
+      Boolean(forwardedHost) &&
+      (cleanOrigin === `${forwardedProto}://${forwardedHost}` ||
+        cleanOrigin === `https://${forwardedHost}` ||
+        cleanOrigin === `http://${forwardedHost}`);
+
+    if (
+      isSameOrigin ||
+      configuredOrigins.includes('*') ||
+      configuredOrigins.includes(cleanOrigin)
+    ) {
+      return callback(null, { origin: true, credentials: true });
+    }
+
+    const corsErr = new Error(`Origin ${origin} not allowed by CORS`);
+    corsErr.status = 403;
+    return callback(corsErr);
   })
 );
 app.use(express.json({ limit: '2mb' }));
@@ -1335,7 +1363,7 @@ app.use((err, _req, res, _next) => {
 
 async function start() {
   try {
-    await connectDB();
+    await ensureDbConnected();
   } catch (err) {
     console.warn(
       '[Server] Starting without initial DB connection (will retry on requests):',
@@ -1347,4 +1375,13 @@ async function start() {
   });
 }
 
-start();
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun && !process.env.VERCEL) {
+  start();
+}
+
+export { app, ensureDbConnected, start };
+export default app;

@@ -32,6 +32,11 @@ export function toUpperClean(value) {
   return String(value ?? '').trim().toUpperCase();
 }
 
+export function isStockPlaceholderRecord(emp) {
+  if (!emp) return false;
+  return String(emp.status || '').trim().toLowerCase() === 'stock';
+}
+
 export function normalizeEmployee(emp) {
   const baseAssets = createEmptyEmployeeAssets();
   const srcAssets = emp?.assets || {};

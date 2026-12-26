@@ -6,20 +6,32 @@ import {
   Pencil,
   Building2,
   MapPin,
+  Archive,
+  ArrowUpRight,
 } from 'lucide-react';
 import ConfirmDialog from '../components/ConfirmDialog';
 import MasterAssetModal from '../components/MasterAssetModal';
+import EmployeeAssetsModal from '../components/EmployeeAssetsModal';
 import {
   LOCATION_COLUMNS,
   getAssetTotal,
   getAssetTotalAmount,
 } from '../data/masterAssetsData';
+import {
+  ALLOTMENT_CATEGORIES,
+  getEmployeeAllottedCount,
+  isStockPlaceholderRecord,
+} from '../data/employeeAllotmentsData';
 import { formatINR, toUpperClean } from '../utils/formatters';
 
 export default function AllAssets({
   masterAssets,
+  employees = [],
   onSaveMasterAsset,
   onDeleteMasterAsset,
+  onUpdateEmployee,
+  onReturnAllottedItem,
+  onMarkItemDamaged,
   locationFilter,
   onChangeLocationFilter,
   isMasterModalOpen,
@@ -29,6 +41,17 @@ export default function AllAssets({
 }) {
   const [masterQuery, setMasterQuery] = useState('');
   const [masterToDelete, setMasterToDelete] = useState(null);
+  const [selectedStockPoolId, setSelectedStockPoolId] = useState(null);
+
+  const stockPoolRecords = useMemo(
+    () => employees.filter(isStockPlaceholderRecord),
+    [employees]
+  );
+
+  const selectedStockPool = useMemo(() => {
+    if (!selectedStockPoolId) return null;
+    return stockPoolRecords.find((r) => r.id === selectedStockPoolId) || null;
+  }, [stockPoolRecords, selectedStockPoolId]);
 
   const selectedLocation = useMemo(() => {
     if (!locationFilter || locationFilter === 'All') return null;
@@ -221,6 +244,48 @@ export default function AllAssets({
           )}
         </div>
       </div>
+
+      {/* Reserve Stock Pools (e.g. ZINMATT Stock Reserve — shown in All Assets without double-counting Master Inventory totals) */}
+      {stockPoolRecords.length > 0 &&
+        (!selectedLocation || selectedLocation.key === 'stock') && (
+          <div className="bg-sky-50/70 border border-sky-200 rounded-xl px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 text-xs font-bold text-sky-900 shrink-0 uppercase">
+              <Archive className="w-4 h-4 text-sky-600 shrink-0" />
+              <span>RESERVE STOCK POOLS:</span>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap flex-1">
+              {stockPoolRecords.map((pool) => {
+                const detailSummary = ALLOTMENT_CATEGORIES.map(
+                  (c) => pool.assets?.[c.key]
+                )
+                  .filter((x) => x && x.model)
+                  .map((x) => toUpperClean(x.model))
+                  .join(', ');
+                const count = getEmployeeAllottedCount(pool);
+                return (
+                  <button
+                    key={pool.id}
+                    type="button"
+                    onClick={() => setSelectedStockPoolId(pool.id)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border bg-white hover:bg-sky-100/70 text-sky-800 border-sky-200 transition-colors cursor-pointer"
+                  >
+                    <span className="font-mono text-[11px] text-sky-600">
+                      {toUpperClean(pool.id)}
+                    </span>
+                    <span className="font-bold">{toUpperClean(pool.name)}</span>
+                    <span className="opacity-80">
+                      · {detailSummary || `${count} ${count === 1 ? 'ITEM' : 'ITEMS'}`}
+                    </span>
+                    <ArrowUpRight className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                  </button>
+                );
+              })}
+            </div>
+            <span className="text-[11px] font-medium text-sky-700/80 shrink-0">
+              Tracked separately (not double-counted in Master totals)
+            </span>
+          </div>
+        )}
 
       {/* Master Inventory Table */}
       <div className="bg-white border border-[#E5E7EB] rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
@@ -467,6 +532,15 @@ export default function AllAssets({
         onSave={onSaveMasterAsset}
         editingItem={editingMasterAsset}
         existingMasterAssets={masterAssets}
+      />
+
+      {/* Reserve Stock Pool Inspector Modal (e.g. ZINMATT) */}
+      <EmployeeAssetsModal
+        employee={selectedStockPool}
+        onClose={() => setSelectedStockPoolId(null)}
+        onUpdateEmployee={onUpdateEmployee}
+        onReturnAllottedItem={onReturnAllottedItem}
+        onMarkItemDamaged={onMarkItemDamaged}
       />
 
       {/* Delete Confirmation Dialog (Master Assets) */}

@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Wrench, Plus, CheckCircle2, Pencil, Trash2 } from 'lucide-react';
+import {
+  Wrench,
+  Plus,
+  CheckCircle2,
+  Pencil,
+  Trash2,
+  AlertTriangle,
+  Archive,
+  ArrowUpRight,
+} from 'lucide-react';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import StatusBadge from '../components/StatusBadge';
@@ -8,6 +17,7 @@ import { getTodayISO, MAINTENANCE_STATUSES } from '../data/seedData';
 import {
   ALLOTMENT_CATEGORIES,
   getEmployeeAllottedCount,
+  getPendingAndDamageNotes,
 } from '../data/employeeAllotmentsData';
 import { formatDisplayDate, formatINR, toUpperClean } from '../utils/formatters';
 
@@ -71,6 +81,7 @@ export default function Maintenance({
   onMarkItemDamaged,
   onUpdateMaintenance,
   onDeleteMaintenance,
+  onInspectEmployee,
   isModalOpen,
   onOpenModal,
   onCloseModal,
@@ -163,6 +174,14 @@ export default function Maintenance({
   );
 
   const openCount = records.filter((r) => r.status !== 'Completed').length;
+
+  const pendingNotes = useMemo(
+    () =>
+      getPendingAndDamageNotes(employees).filter(
+        (note) => note.type === 'damage'
+      ),
+    [employees]
+  );
 
   const closeAnyModal = () => {
     setEditingRecord(null);
@@ -300,6 +319,43 @@ export default function Maintenance({
           </div>
         </div>
       </div>
+
+      {/* Pending / Damage Notes from Staff Register */}
+      {pendingNotes.length > 0 && (
+        <div className="bg-[#FFF7ED] border border-[#FED7AA] rounded-xl px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 text-xs font-bold text-[#9A3412] shrink-0">
+            <AlertTriangle className="w-4 h-4 text-[#FF6B00] shrink-0" />
+            <span>Pending / Damage Notes ({pendingNotes.length}):</span>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap flex-1">
+            {pendingNotes.map((note) => (
+              <button
+                key={note.id}
+                type="button"
+                onClick={() => onInspectEmployee?.(note.employeeId)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                  note.type === 'damage'
+                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
+                    : 'bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200'
+                }`}
+              >
+                {note.type === 'damage' ? (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Archive className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="font-bold">
+                  {toUpperClean(note.employeeName)}
+                </span>
+                <span className="opacity-75">
+                  · {toUpperClean(note.detail)}
+                </span>
+                <ArrowUpRight className="w-3 h-3 opacity-70 shrink-0" />
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Table Card */}
       <div className="bg-white border border-[#E5E7EB] rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">

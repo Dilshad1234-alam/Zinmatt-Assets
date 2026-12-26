@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Package,
   UserCheck,
@@ -6,6 +6,7 @@ import {
   Wrench,
   Users,
   ArrowRight,
+  ArrowLeft,
   PlusCircle,
   UserPlus,
   ArrowLeftRight,
@@ -15,6 +16,7 @@ import {
   Archive,
 } from 'lucide-react';
 import KpiCard from '../components/KpiCard';
+import Modal from '../components/Modal';
 import StatusBadge from '../components/StatusBadge';
 import {
   LOCATION_COLUMNS,
@@ -22,10 +24,13 @@ import {
   getAssetTotalAmount,
 } from '../data/masterAssetsData';
 import {
+  ALLOTMENT_CATEGORIES,
   getEmployeeAllottedCount,
   getPendingAndDamageNotes,
+  isStockPlaceholderRecord,
+  splitEmployeeNameAndTag,
 } from '../data/employeeAllotmentsData';
-import { formatINR, toUpperClean } from '../utils/formatters';
+import { formatINR, getInitials, toUpperClean } from '../utils/formatters';
 
 export default function Dashboard({
   assets,
@@ -35,10 +40,23 @@ export default function Dashboard({
   purchases = [],
   onNavigate,
   onSelectOffice,
+  onOpenEmployees,
   onInspectEmployee,
   onOpenAddAsset,
   onOpenAddEmployee,
 }) {
+  const [allottedModalOpen, setAllottedModalOpen] = useState(false);
+  const [selectedCategoryKey, setSelectedCategoryKey] = useState(null);
+
+  const handleCloseAllottedModal = () => {
+    setAllottedModalOpen(false);
+    setSelectedCategoryKey(null);
+  };
+  const staffEmployees = useMemo(
+    () => employees.filter((emp) => !isStockPlaceholderRecord(emp)),
+    [employees]
+  );
+
   const stats = useMemo(() => {
     const trackedTotal = assets.length;
     const trackedAssigned = assets.filter((a) => a.status === 'Assigned').length;
@@ -73,7 +91,7 @@ export default function Dashboard({
       (sum, item) => sum + (Number(item.stock) || 0),
       0
     );
-    const totalStaffAllotted = employees.reduce(
+    const totalStaffAllotted = staffEmployees.reduce(
       (sum, emp) => sum + getEmployeeAllottedCount(emp),
       0
     );
@@ -108,10 +126,10 @@ export default function Dashboard({
       totalValue,
       trackedValue,
       purchasesValue,
-      employeeCount: employees.length,
+      employeeCount: staffEmployees.length,
       totalStaffAllotted,
     };
-  }, [assets, masterAssets, employees, maintenance, purchases]);
+  }, [assets, masterAssets, staffEmployees, maintenance, purchases]);
 
   const pendingNotes = useMemo(
     () => getPendingAndDamageNotes(employees),
@@ -138,6 +156,129 @@ export default function Dashboard({
       .sort((a, b) => getAssetTotal(b) - getAssetTotal(a))
       .slice(0, 6);
   }, [masterAssets]);
+
+  const allottedBreakdown = useMemo(() => {
+    const categoryRows = ALLOTMENT_CATEGORIES.map((cat) => {
+      let units = 0;
+      const holders = [];
+      for (const emp of staffEmployees) {
+        const item = emp?.assets?.[cat.key];
+        if (item && item.model) {
+          const qty = Math.max(1, Number(item.qty) || 1);
+          units += qty;
+          holders.push({
+            emp,
+            qty,
+            model: toUpperClean(item.model),
+            code: toUpperClean(item.code),
+            inUse: item.inUse !== false,
+          });
+        }
+      }
+      holders.sort(
+        (a, b) =>
+          b.qty - a.qty ||
+          toUpperClean(a.emp.name).localeCompare(toUpperClean(b.emp.name))
+      );
+      return {
+        key: cat.key,
+        label: toUpperClean(cat.label),
+        units,
+        staffCount: holders.length,
+        holders,
+      };
+    }).filter((row) => row.units > 0);
+
+    let additionalUnits = 0;
+    const additionalHolders = [];
+    let customUnits = 0;
+    const customHolders = [];
+
+    for (const emp of staffEmployees) {
+      const addList = (emp?.assets?.additional || []).filter(Boolean);
+      if (addList.length > 0) {
+        additionalUnits += addList.length;
+        additionalHolders.push({
+          emp,
+          qty: addList.length,
+          model: addList.map((entry) => toUpperClean(entry)).join(' · '),
+          code: '',
+          inUse: true,
+        });
+      }
+      const cusList = (emp?.assets?.custom || []).filter((c) => c && c.model);
+      if (cusList.length > 0) {
+        let empCustomQty = 0;
+        const labels = [];
+        for (const c of cusList) {
+          const q = Math.max(1, Number(c.qty) || 1);
+          empCustomQty += q;
+          labels.push(`${toUpperClean(c.category)}: ${toUpperClean(c.model)}`);
+        }
+        customUnits += empCustomQty;
+        customHolders.push({
+          emp,
+          qty: empCustomQty,
+          model: labels.join(' · '),
+          code: '',
+          inUse: cusList.some((c) => c.inUse !== false),
+        });
+      }
+    }
+
+    if (additionalUnits > 0) {
+      additionalHolders.sort(
+        (a, b) =>
+          b.qty - a.qty ||
+          toUpperClean(a.emp.name).localeCompare(toUpperClean(b.emp.name))
+      );
+      categoryRows.push({
+        key: 'additional',
+        label: 'ADDITIONAL GEAR',
+        units: additionalUnits,
+        staffCount: additionalHolders.length,
+        holders: additionalHolders,
+      });
+    }
+    if (customUnits > 0) {
+      customHolders.sort(
+        (a, b) =>
+          b.qty - a.qty ||
+          toUpperClean(a.emp.name).localeCompare(toUpperClean(b.emp.name))
+      );
+      categoryRows.push({
+        key: 'custom',
+        label: 'OTHER / CUSTOM ITEMS',
+        units: customUnits,
+        staffCount: customHolders.length,
+        holders: customHolders,
+      });
+    }
+
+    categoryRows.sort((a, b) => b.units - a.units);
+
+    const staffHolding = staffEmployees
+      .map((emp) => ({
+        emp,
+        count: getEmployeeAllottedCount(emp),
+      }))
+      .filter((entry) => entry.count > 0)
+      .sort((a, b) => b.count - a.count);
+
+    return {
+      categoryRows,
+      staffHolding,
+    };
+  }, [staffEmployees]);
+
+  const selectedCategory = useMemo(() => {
+    if (!selectedCategoryKey) return null;
+    return (
+      allottedBreakdown.categoryRows.find(
+        (cat) => cat.key === selectedCategoryKey
+      ) || null
+    );
+  }, [allottedBreakdown.categoryRows, selectedCategoryKey]);
 
   const quickActions = [
     {
@@ -182,6 +323,8 @@ export default function Dashboard({
           }
           icon={Package}
           tone="slate"
+          onClick={() => onSelectOffice('All')}
+          actionHint="All assets"
         />
         <KpiCard
           label="Allotted to Staff"
@@ -189,6 +332,8 @@ export default function Dashboard({
           subtext="Across employee register"
           icon={UserCheck}
           tone="orange"
+          onClick={() => setAllottedModalOpen(true)}
+          actionHint="Breakdown"
         />
         <KpiCard
           label="Available in Stock"
@@ -196,6 +341,8 @@ export default function Dashboard({
           subtext="Ready in store stock"
           icon={CheckCircle2}
           tone="emerald"
+          onClick={() => onSelectOffice('stock')}
+          actionHint="View stock"
         />
         <KpiCard
           label="Repair / Damaged"
@@ -207,6 +354,8 @@ export default function Dashboard({
           }
           icon={Wrench}
           tone="amber"
+          onClick={() => onNavigate('maintenance')}
+          actionHint="View log"
         />
         <KpiCard
           label="Employees"
@@ -214,6 +363,10 @@ export default function Dashboard({
           subtext={`${stats.totalStaffAllotted} allotted staff items`}
           icon={Users}
           tone="blue"
+          onClick={() =>
+            onOpenEmployees ? onOpenEmployees('all') : onNavigate('employees')
+          }
+          actionHint="View all"
         />
       </div>
 
@@ -421,7 +574,11 @@ export default function Dashboard({
                   <button
                     key={note.id}
                     type="button"
-                    onClick={() => onInspectEmployee(note.employeeId)}
+                    onClick={() =>
+                      note.type === 'stock'
+                        ? onSelectOffice('stock')
+                        : onInspectEmployee(note.employeeId)
+                    }
                     className={`w-full text-left p-3 rounded-xl border transition-colors cursor-pointer flex items-start justify-between gap-2.5 ${
                       note.type === 'damage'
                         ? 'bg-rose-50/60 hover:bg-rose-50 border-rose-200/80'
@@ -460,6 +617,294 @@ export default function Dashboard({
           )}
         </div>
       </div>
+
+      {/* Allotted to Staff Breakdown Modal */}
+      <Modal
+        isOpen={allottedModalOpen}
+        onClose={handleCloseAllottedModal}
+        title={
+          selectedCategory
+            ? `${selectedCategory.label} — ALLOTMENT DETAILS`
+            : 'ALLOTTED TO STAFF — CATEGORY BREAKDOWN'
+        }
+        subtitle={
+          selectedCategory
+            ? `${selectedCategory.units.toLocaleString('en-IN')} ${
+                selectedCategory.units === 1 ? 'UNIT' : 'UNITS'
+              } ALLOTTED TO ${selectedCategory.staffCount} ${
+                selectedCategory.staffCount === 1 ? 'EMPLOYEE' : 'EMPLOYEES'
+              }`
+            : `${stats.totalStaffAllotted.toLocaleString('en-IN')} ALLOTTED UNITS ACROSS ${allottedBreakdown.staffHolding.length} OF ${staffEmployees.length} ${
+                staffEmployees.length === 1 ? 'EMPLOYEE' : 'EMPLOYEES'
+              }`
+        }
+        maxWidth="max-w-3xl"
+      >
+        <div className="space-y-5">
+          {selectedCategory ? (
+            <>
+              {/* Category Drill-Down Header & Back Toggle */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-[#FFF7ED] border border-[#FED7AA]">
+                <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategoryKey(null)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-orange-50 text-slate-800 hover:text-[#EA580C] border border-[#FED7AA] text-xs font-bold tracking-wide transition-colors cursor-pointer shrink-0"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>ALL CATEGORIES</span>
+                  </button>
+                  <div className="min-w-0">
+                    <p className="text-sm font-extrabold text-[#9A3412] truncate">
+                      {selectedCategory.label}
+                    </p>
+                    <p className="text-[11px] font-semibold text-[#C2410C] tabular-nums">
+                      {selectedCategory.staffCount}{' '}
+                      {selectedCategory.staffCount === 1
+                        ? 'EMPLOYEE'
+                        : 'EMPLOYEES'}{' '}
+                      HOLDING THIS CATEGORY
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+                  <span className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-[#FF6B00] text-white text-xs font-extrabold tabular-nums shadow-sm">
+                    {selectedCategory.units.toLocaleString('en-IN')}{' '}
+                    {selectedCategory.units === 1 ? 'UNIT' : 'UNITS'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Employees Holding Selected Category */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    EMPLOYEES HOLDING {selectedCategory.label} (CLICK TO INSPECT)
+                  </p>
+                  <span className="text-xs font-semibold text-slate-500 tabular-nums">
+                    {selectedCategory.holders.length}{' '}
+                    {selectedCategory.holders.length === 1
+                      ? 'EMPLOYEE'
+                      : 'EMPLOYEES'}
+                  </span>
+                </div>
+
+                <div className="max-h-80 overflow-y-auto border border-[#E5E7EB] rounded-xl divide-y divide-slate-100">
+                  {selectedCategory.holders.map((holder) => {
+                    const { emp, qty, model, code, inUse } = holder;
+                    const { displayName, tag } = splitEmployeeNameAndTag(
+                      emp.name
+                    );
+                    const hasDamage = /damage/i.test(model || '');
+                    return (
+                      <button
+                        key={emp.id}
+                        type="button"
+                        onClick={() => {
+                          handleCloseAllottedModal();
+                          onInspectEmployee(emp.id);
+                        }}
+                        className="w-full px-3.5 py-3 hover:bg-[#FFF7ED]/70 transition-colors flex items-center justify-between gap-3 text-left cursor-pointer"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <div className="w-8 h-8 rounded-full bg-[#FFF7ED] text-[#EA580C] border border-[#FED7AA] flex items-center justify-center text-xs font-bold shrink-0 mt-0.5">
+                            {getInitials(displayName)}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-sm font-semibold text-slate-900 truncate">
+                                {toUpperClean(displayName)}
+                              </span>
+                              {tag && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-bold uppercase shrink-0">
+                                  {toUpperClean(tag)}
+                                </span>
+                              )}
+                              {!inUse && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-bold uppercase shrink-0">
+                                  NOT IN USE
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              {toUpperClean(emp.id)}
+                              {emp.phone ? ` · ${emp.phone}` : ''}
+                            </p>
+                            {model && (
+                              <p
+                                className={`text-xs font-semibold mt-1 truncate ${
+                                  hasDamage
+                                    ? 'text-rose-600'
+                                    : 'text-slate-700'
+                                }`}
+                              >
+                                {model}
+                                {code ? ` · CODE: ${code}` : ''}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="inline-flex items-center justify-center min-w-[38px] h-7 px-2.5 rounded-full bg-[#FFF7ED] text-[#EA580C] border border-[#FED7AA] text-xs font-extrabold tabular-nums">
+                            {qty > 1 ? `×${qty}` : `${qty} UNIT`}
+                          </span>
+                          <ArrowUpRight className="w-3.5 h-3.5 text-slate-400" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              {/* Category Breakdown Grid (Clickable) */}
+              <div>
+                <div className="flex items-center justify-between mb-2.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    ITEMS BY CATEGORY (CLICK TO DRILL DOWN)
+                  </p>
+                  <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
+                    {allottedBreakdown.categoryRows.length}{' '}
+                    {allottedBreakdown.categoryRows.length === 1
+                      ? 'CATEGORY'
+                      : 'CATEGORIES'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                  {allottedBreakdown.categoryRows.map((cat) => (
+                    <div
+                      key={cat.key}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedCategoryKey(cat.key)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedCategoryKey(cat.key);
+                        }
+                      }}
+                      aria-label={`INSPECT ${cat.label}: ${cat.units} UNITS ACROSS ${cat.staffCount} EMPLOYEES`}
+                      className="group p-3 rounded-xl bg-[#FAFAFA] hover:bg-[#FFF7ED]/70 border border-[#E5E7EB] hover:border-[#FF6B00]/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF6B00]/40 focus-visible:border-[#FF6B00] flex items-center justify-between gap-2 cursor-pointer transition-all"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1">
+                          <p className="text-xs font-bold text-slate-800 group-hover:text-[#EA580C] truncate transition-colors">
+                            {toUpperClean(cat.label)}
+                          </p>
+                          <ArrowUpRight className="w-3 h-3 text-[#FF6B00] opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 shrink-0 transition-opacity" />
+                        </div>
+                        <p className="text-[11px] font-medium text-slate-500 tabular-nums mt-0.5">
+                          {cat.staffCount}{' '}
+                          {cat.staffCount === 1 ? 'EMPLOYEE' : 'EMPLOYEES'}
+                        </p>
+                      </div>
+                      <span className="inline-flex items-center justify-center min-w-[34px] h-7 px-2 rounded-full bg-[#FFF7ED] group-hover:bg-[#FF6B00] text-[#EA580C] group-hover:text-white border border-[#FED7AA] group-hover:border-[#FF6B00] text-xs font-extrabold tabular-nums shrink-0 transition-colors">
+                        {cat.units}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Click-to-Inspect Employee List */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    STAFF HOLDING EQUIPMENT (CLICK TO INSPECT)
+                  </p>
+                  <span className="text-xs font-semibold text-slate-500 tabular-nums">
+                    {allottedBreakdown.staffHolding.length} STAFF
+                  </span>
+                </div>
+                <div className="max-h-64 overflow-y-auto border border-[#E5E7EB] rounded-xl divide-y divide-slate-100">
+                  {allottedBreakdown.staffHolding.map(({ emp, count }) => {
+                    const { displayName, tag } = splitEmployeeNameAndTag(
+                      emp.name
+                    );
+                    return (
+                      <button
+                        key={emp.id}
+                        type="button"
+                        onClick={() => {
+                          handleCloseAllottedModal();
+                          onInspectEmployee(emp.id);
+                        }}
+                        className="w-full px-3.5 py-2.5 hover:bg-[#FFF7ED]/70 transition-colors flex items-center justify-between gap-3 text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-8 h-8 rounded-full bg-[#FFF7ED] text-[#EA580C] border border-[#FED7AA] flex items-center justify-center text-xs font-bold shrink-0">
+                            {getInitials(displayName)}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-sm font-semibold text-slate-900 truncate">
+                                {toUpperClean(displayName)}
+                              </span>
+                              {tag && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-bold uppercase shrink-0">
+                                  {toUpperClean(tag)}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] font-mono text-slate-500">
+                              {toUpperClean(emp.id)}
+                              {emp.phone ? ` · ${emp.phone}` : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {emp.status !== 'Active' && (
+                            <StatusBadge status={emp.status} showDot={false} />
+                          )}
+                          <span className="inline-flex items-center justify-center min-w-[32px] h-6 px-2 rounded-full bg-[#FFF7ED] text-[#EA580C] border border-[#FED7AA] text-xs font-bold tabular-nums">
+                            {count} {count === 1 ? 'ITEM' : 'ITEMS'}
+                          </span>
+                          <ArrowUpRight className="w-3.5 h-3.5 text-slate-400" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Footer Actions */}
+          <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={handleCloseAllottedModal}
+              className="px-4 py-2 text-xs font-bold tracking-wide text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+            >
+              CLOSE
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const targetFilter =
+                  selectedCategoryKey === 'mobile' ||
+                  selectedCategoryKey === 'laptop' ||
+                  selectedCategoryKey === 'additional'
+                    ? selectedCategoryKey
+                    : 'allotted';
+                handleCloseAllottedModal();
+                if (onOpenEmployees) {
+                  onOpenEmployees(targetFilter);
+                } else {
+                  onNavigate('employees');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold tracking-wide text-white bg-[#FF6B00] hover:bg-[#EA580C] rounded-lg shadow-sm shadow-orange-500/20 transition-colors cursor-pointer"
+            >
+              <span>OPEN IN EMPLOYEES</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

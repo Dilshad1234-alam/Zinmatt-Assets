@@ -236,6 +236,7 @@ export default function App() {
   const [masterLocationFilter, setMasterLocationFilter] = useState(
     initialNav.masterLocationFilter
   );
+  const [employeeFilter, setEmployeeFilter] = useState('all');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [addAssetOpen, setAddAssetOpen] = useState(false);
@@ -245,6 +246,8 @@ export default function App() {
   const [masterModalOpen, setMasterModalOpen] = useState(false);
   const [editingMasterAsset, setEditingMasterAsset] = useState(null);
   const [focusedEmployeeId, setFocusedEmployeeId] = useState(null);
+  const [preselectedAssignEmployeeId, setPreselectedAssignEmployeeId] =
+    useState('');
 
   // Mirror latest authoritative state to localStorage as offline fallback cache only
   useEffect(() => {
@@ -1106,9 +1109,19 @@ export default function App() {
     setActivePage('assets');
   };
 
+  const handleOpenEmployees = (filterId = 'all') => {
+    setEmployeeFilter(filterId || 'all');
+    setActivePage('employees');
+  };
+
   const handleInspectEmployee = (employeeId) => {
     setFocusedEmployeeId(employeeId);
     setActivePage('employees');
+  };
+
+  const handleQuickAssignEmployee = (employeeId) => {
+    setPreselectedAssignEmployeeId(employeeId || '');
+    setActivePage('handover');
   };
 
   const headerCtaConfig = {
@@ -1170,6 +1183,7 @@ export default function App() {
               purchases={state.purchases}
               onNavigate={setActivePage}
               onSelectOffice={handleSelectOffice}
+              onOpenEmployees={handleOpenEmployees}
               onInspectEmployee={handleInspectEmployee}
               onOpenAddAsset={() => {
                 setEditingMasterAsset(null);
@@ -1184,10 +1198,13 @@ export default function App() {
             <Employees
               employees={state.employees}
               assets={state.assets}
+              activeFilter={employeeFilter}
+              onChangeFilter={setEmployeeFilter}
               onUpdateEmployee={handleUpdateEmployee}
               onDeleteEmployee={handleDeleteEmployee}
               onReturnAllottedItem={handleReturnAllottedItem}
               onMarkItemDamaged={handleMarkItemDamaged}
+              onQuickAssignEmployee={handleQuickAssignEmployee}
               focusedEmployeeId={focusedEmployeeId}
               onClearFocusedEmployee={() => setFocusedEmployeeId(null)}
             />
@@ -1196,8 +1213,12 @@ export default function App() {
           {activePage === 'assets' && (
             <AllAssets
               masterAssets={state.masterAssets}
+              employees={state.employees}
               onSaveMasterAsset={handleSaveMasterAsset}
               onDeleteMasterAsset={handleDeleteMasterAsset}
+              onUpdateEmployee={handleUpdateEmployee}
+              onReturnAllottedItem={handleReturnAllottedItem}
+              onMarkItemDamaged={handleMarkItemDamaged}
               locationFilter={masterLocationFilter}
               onChangeLocationFilter={setMasterLocationFilter}
               isMasterModalOpen={masterModalOpen}
@@ -1222,6 +1243,10 @@ export default function App() {
               onSaveHandover={handleSaveHandover}
               onAssignStockToEmployee={handleAssignStockToEmployee}
               onReturnAllottedItem={handleReturnAllottedItem}
+              preselectedAssignEmployeeId={preselectedAssignEmployeeId}
+              onConsumePreselectedAssignEmployee={() =>
+                setPreselectedAssignEmployeeId('')
+              }
             />
           )}
 
@@ -1234,6 +1259,7 @@ export default function App() {
               onMarkItemDamaged={handleMarkItemDamaged}
               onUpdateMaintenance={handleUpdateMaintenance}
               onDeleteMaintenance={handleDeleteMaintenance}
+              onInspectEmployee={handleInspectEmployee}
               isModalOpen={logRepairOpen}
               onOpenModal={() => setLogRepairOpen(true)}
               onCloseModal={() => setLogRepairOpen(false)}

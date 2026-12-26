@@ -4,30 +4,32 @@ import {
   Package,
   Phone,
   AlertTriangle,
-  Archive,
   Users,
   Trash2,
+  Pencil,
+  Plus,
 } from 'lucide-react';
 import StatusBadge from '../components/StatusBadge';
 import ConfirmDialog from '../components/ConfirmDialog';
+import Modal from '../components/Modal';
 import EmployeeAssetsModal from '../components/EmployeeAssetsModal';
 import {
-  ALLOTMENT_CATEGORIES,
   getEmployeeAllottedCount,
-  getEmployeeCategoryTags,
   getEmployeeSearchableText,
   getPendingAndDamageNotes,
   hasEmployeeDamageFlag,
+  isStockPlaceholderRecord,
   splitEmployeeNameAndTag,
 } from '../data/employeeAllotmentsData';
 import { getInitials, toUpperClean } from '../utils/formatters';
 
 const FILTER_PILLS = [
-  { id: 'all', label: 'All' },
-  { id: 'laptop', label: 'Has Laptop' },
-  { id: 'mobile', label: 'Has Mobile' },
-  { id: 'additional', label: 'Additional Gear' },
-  { id: 'special', label: 'Stock / Special' },
+  { id: 'all', label: 'ALL' },
+  { id: 'allotted', label: 'HAS ALLOTTED' },
+  { id: 'laptop', label: 'HAS LAPTOP' },
+  { id: 'mobile', label: 'HAS MOBILE' },
+  { id: 'additional', label: 'ADDITIONAL GEAR' },
+  { id: 'flagged', label: 'FLAGGED / DAMAGE' },
 ];
 
 function hasNonEmptyAsset(assetObj) {
@@ -79,43 +81,14 @@ function hasAdditionalGear(emp) {
   );
 }
 
-function hasSpecialStockNote(emp) {
-  const assets = emp?.assets || {};
-  for (const cat of ALLOTMENT_CATEGORIES) {
-    const item = assets[cat.key];
-    if (item && /\bstock\b/i.test(item.model || '')) return true;
-  }
-  if (
-    Array.isArray(assets.custom) &&
-    assets.custom.some(
-      (c) =>
-        /\bstock\b/i.test(c?.model || '') ||
-        /\bstock\b/i.test(c?.category || '')
-    )
-  ) {
-    return true;
-  }
-  if (
-    Array.isArray(assets.additional) &&
-    assets.additional.some((a) => /\bstock\b/i.test(a || ''))
-  ) {
-    return true;
-  }
-  return false;
-}
-
 function matchesEmployeeFilter(emp, filterId) {
   if (filterId === 'all') return true;
+  if (filterId === 'allotted') return getEmployeeAllottedCount(emp) > 0;
   if (filterId === 'laptop') return hasLaptopAsset(emp);
   if (filterId === 'mobile') return hasMobileAsset(emp);
   if (filterId === 'additional') return hasAdditionalGear(emp);
-  if (filterId === 'special') {
-    return (
-      emp?.status === 'Stock' ||
-      emp?.status === 'Flagged/Damage' ||
-      hasEmployeeDamageFlag(emp) ||
-      hasSpecialStockNote(emp)
-    );
+  if (filterId === 'flagged') {
+    return emp?.status === 'Flagged/Damage' || hasEmployeeDamageFlag(emp);
   }
   return true;
 }
@@ -123,17 +96,53 @@ function matchesEmployeeFilter(emp, filterId) {
 export default function Employees({
   employees,
   assets,
+  activeFilter: controlledFilter,
+  onChangeFilter,
   onUpdateEmployee,
   onDeleteEmployee,
   onReturnAllottedItem,
   onMarkItemDamaged,
+  onQuickAssignEmployee,
   focusedEmployeeId = null,
   onClearFocusedEmployee,
 }) {
   const [query, setQuery] = useState('');
-  const [activeFilter, setActiveFilter] = useState('all');
+  const [localFilter, setLocalFilter] = useState('all');
   const [selectedEmployeeId, setSelectedEmployeeId] = useState(null);
   const [employeeToDelete, setEmployeeToDelete] = useState(null);
+  const [editingEmployee, setEditingEmployee] = useState(null);
+  const [editName, setEditName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editDepartment, setEditDepartment] = useState('');
+  const [editError, setEditError] = useState('');
+
+  const activeFilter = controlledFilter ?? localFilter;
+  const setActiveFilter = onChangeFilter || setLocalFilter;
+
+  const openEditEmployee = (emp) => {
+    setEditingEmployee(emp);
+    setEditName(toUpperClean(emp.name));
+    setEditPhone(emp.phone || '');
+    setEditDepartment(toUpperClean(emp.department));
+    setEditError('');
+  };
+
+  const handleSaveEmployeeEdit = (e) => {
+    e.preventDefault();
+    if (!editingEmployee) return;
+    const cleanName = toUpperClean(editName);
+    if (!cleanName) {
+      setEditError('Employee name is required.');
+      return;
+    }
+    onUpdateEmployee?.({
+      ...editingEmployee,
+      name: cleanName,
+      phone: editPhone.trim(),
+      department: toUpperClean(editDepartment),
+    });
+    setEditingEmployee(null);
+  };
 
   const activeModalEmployeeId = selectedEmployeeId || focusedEmployeeId;
 
@@ -142,22 +151,27 @@ export default function Employees({
     if (onClearFocusedEmployee) onClearFocusedEmployee();
   };
 
+  const staffEmployees = useMemo(
+    () => employees.filter((emp) => !isStockPlaceholderRecord(emp)),
+    [employees]
+  );
+
   const employeesByFilter = useMemo(() => {
     const grouped = {};
     for (const pill of FILTER_PILLS) {
-      grouped[pill.id] = employees.filter((emp) =>
+      grouped[pill.id] = staffEmployees.filter((emp) =>
         matchesEmployeeFilter(emp, pill.id)
       );
     }
     return grouped;
-  }, [employees]);
+  }, [staffEmployees]);
 
   const filteredEmployees = useMemo(() => {
-    const baseList = employeesByFilter[activeFilter] || employees;
+    const baseList = employeesByFilter[activeFilter] || staffEmployees;
     const q = query.trim().toLowerCase();
     if (!q) return baseList;
     return baseList.filter((emp) => getEmployeeSearchableText(emp).includes(q));
-  }, [employeesByFilter, activeFilter, employees, query]);
+  }, [employeesByFilter, activeFilter, staffEmployees, query]);
 
   const selectedEmployee = useMemo(() => {
     if (!activeModalEmployeeId) return null;
@@ -169,9 +183,12 @@ export default function Employees({
     return assets.filter((a) => a.assignedTo === selectedEmployee.name);
   }, [assets, selectedEmployee]);
 
-  const pendingNotes = useMemo(
-    () => getPendingAndDamageNotes(employees),
-    [employees]
+  const damageNotes = useMemo(
+    () =>
+      getPendingAndDamageNotes(staffEmployees).filter(
+        (note) => note.type === 'damage'
+      ),
+    [staffEmployees]
   );
 
   return (
@@ -196,8 +213,10 @@ export default function Employees({
               {filteredEmployees.length}
             </span>{' '}
             of{' '}
-            <span className="font-bold text-slate-900">{employees.length}</span>{' '}
-            {employees.length === 1 ? 'employee' : 'employees'}
+            <span className="font-bold text-slate-900">
+              {staffEmployees.length}
+            </span>{' '}
+            {staffEmployees.length === 1 ? 'employee' : 'employees'}
           </div>
         </div>
 
@@ -232,30 +251,22 @@ export default function Employees({
         </div>
       </div>
 
-      {/* Pending / Damage Notes Highlight Strip */}
-      {pendingNotes.length > 0 && (
+      {/* Pending / Damage Notes Highlight Strip (Staff Damage Flags Only) */}
+      {damageNotes.length > 0 && (
         <div className="bg-[#FFF7ED] border border-[#FED7AA] rounded-xl px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 text-xs font-bold text-[#9A3412] shrink-0">
+          <div className="flex items-center gap-2 text-xs font-bold text-[#9A3412] shrink-0 uppercase">
             <AlertTriangle className="w-4 h-4 text-[#FF6B00] shrink-0" />
-            <span>Pending / Damage Notes:</span>
+            <span>PENDING / DAMAGE NOTES:</span>
           </div>
           <div className="flex items-center gap-2 flex-wrap flex-1">
-            {pendingNotes.map((note) => (
+            {damageNotes.map((note) => (
               <button
                 key={note.id}
                 type="button"
                 onClick={() => setSelectedEmployeeId(note.employeeId)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
-                  note.type === 'damage'
-                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
-                    : 'bg-sky-50 hover:bg-sky-100 text-sky-700 border-sky-200'
-                }`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200 transition-colors cursor-pointer"
               >
-                {note.type === 'damage' ? (
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <Archive className="w-3.5 h-3.5 shrink-0" />
-                )}
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 <span className="font-bold">
                   {toUpperClean(note.employeeName)}
                 </span>
@@ -268,19 +279,19 @@ export default function Employees({
         </div>
       )}
 
-      {/* Employees Table Card */}
+      {/* Employees Table Card (Employee-Only View) */}
       <div className="bg-white border border-[#E5E7EB] rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
         <div className="max-h-[calc(100vh-300px)] min-h-[340px] overflow-auto">
           <table className="w-full text-left border-collapse">
             <thead className="sticky top-0 z-10 bg-[#FAFAFA] shadow-[inset_0_-1px_0_#E5E7EB]">
               <tr className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                <th className="py-3.5 px-5 min-w-[210px]">Employee</th>
-                <th className="py-3.5 px-4 whitespace-nowrap">Employee ID</th>
-                <th className="py-3.5 px-4 whitespace-nowrap">Phone</th>
-                <th className="py-3.5 px-4 min-w-[260px]">Allotted Assets</th>
-                <th className="py-3.5 px-4 whitespace-nowrap">Status</th>
+                <th className="py-3.5 px-5 min-w-[220px]">EMPLOYEE</th>
+                <th className="py-3.5 px-4 whitespace-nowrap">EMPLOYEE ID</th>
+                <th className="py-3.5 px-4 whitespace-nowrap">PHONE</th>
+                <th className="py-3.5 px-4 whitespace-nowrap">DEPARTMENT</th>
+                <th className="py-3.5 px-4 whitespace-nowrap">STATUS</th>
                 <th className="py-3.5 px-5 text-right whitespace-nowrap">
-                  Action
+                  ACTION
                 </th>
               </tr>
             </thead>
@@ -304,15 +315,12 @@ export default function Employees({
                   const { displayName, tag } = splitEmployeeNameAndTag(
                     emp.name
                   );
-                  const categoryTags = getEmployeeCategoryTags(emp);
-                  const totalItems = getEmployeeAllottedCount(emp);
-                  const visibleTags = categoryTags.slice(0, 4);
-                  const extraCount = categoryTags.length - visibleTags.length;
 
                   return (
                     <tr
                       key={emp.id}
-                      className="hover:bg-slate-50/80 transition-colors"
+                      onClick={() => setSelectedEmployeeId(emp.id)}
+                      className="hover:bg-[#FFF7ED]/50 transition-colors cursor-pointer"
                     >
                       <td className="py-3 px-5">
                         <div className="flex items-center gap-3">
@@ -320,8 +328,6 @@ export default function Employees({
                             className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold shrink-0 border ${
                               emp.status === 'Flagged/Damage'
                                 ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                : emp.status === 'Stock'
-                                ? 'bg-sky-50 text-sky-700 border-sky-200'
                                 : 'bg-[#FFF7ED] text-[#EA580C] border-[#FED7AA]'
                             }`}
                           >
@@ -338,18 +344,13 @@ export default function Employees({
                                 </span>
                               )}
                             </div>
-                            {emp.department && (
-                              <p className="text-[11px] text-slate-500">
-                                {toUpperClean(emp.department)}
-                              </p>
-                            )}
                           </div>
                         </div>
                       </td>
 
                       <td className="py-3 px-4 whitespace-nowrap">
                         <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-slate-100 text-slate-700 font-mono text-xs font-semibold">
-                          {emp.id}
+                          {toUpperClean(emp.id)}
                         </span>
                       </td>
 
@@ -364,63 +365,71 @@ export default function Employees({
                         )}
                       </td>
 
-                      <td className="py-3 px-4">
-                        {categoryTags.length === 0 ? (
-                          <span className="text-xs text-slate-400">
-                            No items allotted
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {emp.department ? (
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 text-xs font-semibold uppercase">
+                            {toUpperClean(emp.department)}
                           </span>
                         ) : (
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="inline-flex items-center justify-center min-w-[24px] h-5 px-1.5 rounded-full bg-[#FFF7ED] text-[#EA580C] border border-[#FED7AA] text-[11px] font-extrabold tabular-nums">
-                              {totalItems}
-                            </span>
-                            {visibleTags.map((t) => (
-                              <span
-                                key={t.key}
-                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold ${
-                                  t.damaged
-                                    ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                                    : 'bg-slate-100 text-slate-700'
-                                }`}
-                              >
-                                {t.label}
-                                {t.qty > 1 && (
-                                  <span className="text-[10px] font-bold text-[#EA580C] tabular-nums">
-                                    ×{t.qty}
-                                  </span>
-                                )}
-                              </span>
-                            ))}
-                            {extraCount > 0 && (
-                              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[11px] font-semibold tabular-nums">
-                                +{extraCount} more
-                              </span>
-                            )}
-                          </div>
+                          <span className="text-slate-400">—</span>
                         )}
                       </td>
 
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <StatusBadge status={emp.status} />
+                        <StatusBadge status={emp.status} className="uppercase" />
                       </td>
 
                       <td className="py-3 px-5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          {onQuickAssignEmployee && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onQuickAssignEmployee(emp.id);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-[#FF6B00] hover:bg-[#EA580C] shadow-sm shadow-orange-500/15 transition-colors cursor-pointer"
+                              title={`Assign asset to ${toUpperClean(displayName)}`}
+                            >
+                              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+                              <span>Assign</span>
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => setSelectedEmployeeId(emp.id)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedEmployeeId(emp.id);
+                            }}
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-[#EA580C] bg-[#FFF7ED] hover:bg-[#FFEDD5] border border-[#FED7AA]/80 transition-colors cursor-pointer"
                           >
                             <Package className="w-3.5 h-3.5" />
                             <span>View assets</span>
                           </button>
+                          {onUpdateEmployee && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEditEmployee(emp);
+                              }}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-[#EA580C] hover:bg-[#FFF7ED] transition-colors cursor-pointer"
+                              title={`Edit ${toUpperClean(displayName)}`}
+                              aria-label={`Edit ${toUpperClean(displayName)}`}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           {onDeleteEmployee && (
                             <button
                               type="button"
-                              onClick={() => setEmployeeToDelete(emp)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEmployeeToDelete(emp);
+                              }}
                               className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                              title={`Delete ${displayName}`}
-                              aria-label={`Delete ${displayName}`}
+                              title={`Delete ${toUpperClean(displayName)}`}
+                              aria-label={`Delete ${toUpperClean(displayName)}`}
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -445,6 +454,86 @@ export default function Employees({
         onReturnAllottedItem={onReturnAllottedItem}
         onMarkItemDamaged={onMarkItemDamaged}
       />
+
+      {/* Quick Edit Employee Modal */}
+      <Modal
+        isOpen={Boolean(editingEmployee)}
+        onClose={() => setEditingEmployee(null)}
+        title="EDIT EMPLOYEE"
+        subtitle={
+          editingEmployee
+            ? `Update profile details for ${editingEmployee.id}`
+            : ''
+        }
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleSaveEmployeeEdit} className="space-y-4">
+          {editError && (
+            <div className="px-3.5 py-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+              {editError}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              NAME <span className="text-[#FF6B00]">*</span>
+            </label>
+            <input
+              type="text"
+              value={editName}
+              onChange={(e) => {
+                setEditName(e.target.value);
+                if (editError) setEditError('');
+              }}
+              placeholder="e.g. MANISH RAWAT"
+              className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#FF6B00]/25 focus:border-[#FF6B00] uppercase"
+              autoFocus
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              PHONE
+            </label>
+            <input
+              type="text"
+              value={editPhone}
+              onChange={(e) => setEditPhone(e.target.value)}
+              placeholder="e.g. 9876543210"
+              className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#FF6B00]/25 focus:border-[#FF6B00] tabular-nums"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              DEPARTMENT
+            </label>
+            <input
+              type="text"
+              value={editDepartment}
+              onChange={(e) => setEditDepartment(e.target.value)}
+              placeholder="e.g. TECHNOLOGY, SALES, MARKETING"
+              className="w-full px-3.5 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#FF6B00]/25 focus:border-[#FF6B00] uppercase"
+            />
+          </div>
+
+          <div className="pt-2 flex items-center justify-end gap-2.5 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setEditingEmployee(null)}
+              className="px-4 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="px-4 py-2 text-sm font-semibold text-white bg-[#FF6B00] hover:bg-[#EA580C] rounded-lg shadow-sm shadow-orange-500/20 transition-colors cursor-pointer"
+            >
+              Save Changes
+            </button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Delete Employee Confirmation Dialog */}
       <ConfirmDialog

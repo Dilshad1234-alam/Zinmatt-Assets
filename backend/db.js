@@ -1,29 +1,57 @@
 import mongoose from 'mongoose';
 
-let isConnected = false;
+const globalCache = globalThis.__assetdeskMongooseCache || {
+  conn: null,
+  promise: null,
+};
+globalThis.__assetdeskMongooseCache = globalCache;
 
 export async function connectDB() {
-  if (isConnected && mongoose.connection.readyState === 1) {
-    return mongoose.connection;
+  // Reuse active connection across warm serverless invocations
+  if (globalCache.conn && mongoose.connection.readyState === 1) {
+    return globalCache.conn;
+  }
+
+  // Reset stale cache if socket disconnected or failed previously
+  if (
+    mongoose.connection.readyState !== 1 &&
+    mongoose.connection.readyState !== 2
+  ) {
+    globalCache.conn = null;
+    globalCache.promise = null;
   }
 
   const uri = process.env.MONGODB_URI;
   if (!uri) {
     throw new Error(
-      'Missing MONGODB_URI environment variable. Copy .env.example to .env and configure your MongoDB Atlas URI.'
+      'Missing MONGODB_URI environment variable. Configure MONGODB_URI in backend/.env (local) or Vercel Environment Variables (production).'
     );
   }
 
-  await mongoose.connect(uri, {
-    serverSelectionTimeoutMS: 10000,
-  });
+  if (!globalCache.promise) {
+    globalCache.promise = mongoose
+      .connect(uri, {
+        serverSelectionTimeoutMS: 10000,
+        bufferCommands: false,
+      })
+      .then((mongooseInstance) => {
+        console.log(
+          `[MongoDB] Connected to database "${mongooseInstance.connection.name}"`
+        );
+        return mongooseInstance.connection;
+      })
+      .catch((err) => {
+        globalCache.promise = null;
+        globalCache.conn = null;
+        throw err;
+      });
+  }
 
-  isConnected = true;
-  console.log(
-    `[MongoDB] Connected to database "${mongoose.connection.name}"`
-  );
-  return mongoose.connection;
+  globalCache.conn = await globalCache.promise;
+  return globalCache.conn;
 }
+
+export const ensureDbConnected = connectDB;
 
 /**
  * Executes a callback inside a MongoDB multi-document transaction (supported on Atlas replica sets).

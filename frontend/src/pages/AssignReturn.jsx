@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   History,
@@ -82,9 +82,13 @@ export default function AssignReturn({
   onSaveHandover,
   onAssignStockToEmployee,
   onReturnAllottedItem,
+  preselectedAssignEmployeeId = '',
+  onConsumePreselectedAssignEmployee,
 }) {
   // --- Card 1: Assign Asset State ---
-  const [assignEmpId, setAssignEmpId] = useState('');
+  const [assignEmpId, setAssignEmpId] = useState(
+    () => preselectedAssignEmployeeId || ''
+  );
   const [assignAssetName, setAssignAssetName] = useState('');
   const [assignCategory, setAssignCategory] = useState('');
   const [assignQty, setAssignQty] = useState('1');
@@ -92,6 +96,14 @@ export default function AssignReturn({
   const [assignNotes, setAssignNotes] = useState('');
   const [assignError, setAssignError] = useState('');
   const [assignSuccess, setAssignSuccess] = useState('');
+
+  useEffect(() => {
+    if (!preselectedAssignEmployeeId) return;
+    setAssignEmpId(preselectedAssignEmployeeId);
+    setAssignError('');
+    setAssignSuccess('');
+    onConsumePreselectedAssignEmployee?.();
+  }, [preselectedAssignEmployeeId, onConsumePreselectedAssignEmployee]);
 
   // --- Card 2: Return Asset State ---
   const [returnEmpId, setReturnEmpId] = useState('');
