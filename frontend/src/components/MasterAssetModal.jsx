@@ -4,20 +4,9 @@ import {
   LOCATION_COLUMNS,
   getAssetTotal,
   normalizeMasterAsset,
+  suggestNextMasterAssetId,
 } from '../data/masterAssetsData';
 import { formatINR, toUpperClean } from '../utils/formatters';
-
-function suggestNextMasterId(existingMasterAssets) {
-  let maxNum = 0;
-  for (const item of existingMasterAssets) {
-    const match = /^MA-(\d+)$/i.exec(item.id || '');
-    if (match) {
-      const n = parseInt(match[1], 10);
-      if (n > maxNum) maxNum = n;
-    }
-  }
-  return `MA-${String(maxNum + 1).padStart(2, '0')}`;
-}
 
 const EMPTY_COUNTS = {
   aBlock: 0,
@@ -36,6 +25,12 @@ export default function MasterAssetModal({
   existingMasterAssets = [],
 }) {
   const isEditMode = Boolean(editingItem);
+  const autoNextId = useMemo(
+    () => suggestNextMasterAssetId(existingMasterAssets),
+    [existingMasterAssets]
+  );
+
+  const [assetId, setAssetId] = useState('');
   const [name, setName] = useState('');
   const [unitAmount, setUnitAmount] = useState('0');
   const [counts, setCounts] = useState(EMPTY_COUNTS);
@@ -44,6 +39,7 @@ export default function MasterAssetModal({
   useEffect(() => {
     if (!isOpen) return;
     if (editingItem) {
+      setAssetId(toUpperClean(editingItem.assetId || editingItem.id));
       setName(editingItem.name || '');
       setUnitAmount(String(Math.max(0, Number(editingItem.unitAmount) || 0)));
       setCounts({
@@ -55,12 +51,13 @@ export default function MasterAssetModal({
         stock: editingItem.stock ?? 0,
       });
     } else {
+      setAssetId(suggestNextMasterAssetId(existingMasterAssets));
       setName('');
       setUnitAmount('0');
       setCounts({ ...EMPTY_COUNTS });
     }
     setError('');
-  }, [isOpen, editingItem]);
+  }, [isOpen, editingItem, existingMasterAssets]);
 
   const calculatedTotal = useMemo(() => {
     return getAssetTotal(counts);
@@ -103,6 +100,21 @@ export default function MasterAssetModal({
       return;
     }
 
+    const originalId = isEditMode
+      ? toUpperClean(editingItem.assetId || editingItem.id)
+      : '';
+    const resolvedId = toUpperClean(assetId) || autoNextId;
+
+    const duplicate = existingMasterAssets.some((item) => {
+      const existingCode = toUpperClean(item.assetId || item.id);
+      if (isEditMode && existingCode === originalId) return false;
+      return existingCode === resolvedId;
+    });
+    if (duplicate) {
+      setError(`Asset ID "${resolvedId}" already exists. Please use a unique ID.`);
+      return;
+    }
+
     const parsedUnit = unitAmount === '' ? 0 : Number(unitAmount);
     if (Number.isNaN(parsedUnit) || parsedUnit < 0) {
       setError('Please enter a valid unit amount (0 or greater).');
@@ -116,13 +128,13 @@ export default function MasterAssetModal({
 
     onSave(
       normalizeMasterAsset({
-        id: isEditMode
-          ? editingItem.id
-          : suggestNextMasterId(existingMasterAssets),
+        id: resolvedId,
+        assetId: resolvedId,
         name: trimmedName,
         ...normalized,
         unitAmount: parsedUnit,
-      })
+      }),
+      originalId
     );
     onClose();
   };
@@ -137,8 +149,10 @@ export default function MasterAssetModal({
       title={isEditMode ? 'Edit Master Asset' : 'Add Master Asset'}
       subtitle={
         isEditMode
-          ? `Update office-wise counts and pricing for ${editingItem.id}. Totals update automatically.`
-          : 'Add a new item to the office-wise master inventory.'
+          ? `Update asset ID, office-wise counts, and pricing for ${toUpperClean(
+              editingItem.assetId || editingItem.id
+            )}. Totals update automatically.`
+          : `Add a new item to the office-wise master inventory (Auto ID: ${autoNextId}).`
       }
       maxWidth="max-w-lg"
     >
@@ -149,8 +163,37 @@ export default function MasterAssetModal({
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          <div className="sm:col-span-2">
+        {/* Asset ID + Asset Name + Unit Amount */}
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+          <div className="sm:col-span-4">
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Asset ID
+              </label>
+              {!isEditMode && (
+                <span className="px-1.5 py-0.5 rounded bg-[#FFF7ED] text-[#EA580C] border border-[#FED7AA] text-[10px] font-bold uppercase tracking-wide">
+                  AUTO
+                </span>
+              )}
+            </div>
+            <input
+              type="text"
+              value={assetId}
+              readOnly={!isEditMode}
+              onChange={(e) => {
+                setAssetId(e.target.value.toUpperCase());
+                if (error) setError('');
+              }}
+              placeholder={autoNextId}
+              className={`${inputClass} font-mono tabular-nums font-bold uppercase ${
+                !isEditMode
+                  ? 'bg-[#FFF7ED]/60 text-[#C2410C] border-[#FED7AA] cursor-default'
+                  : ''
+              }`}
+            />
+          </div>
+
+          <div className="sm:col-span-5">
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
               Asset Name <span className="text-[#FF6B00]">*</span>
             </label>
@@ -161,13 +204,13 @@ export default function MasterAssetModal({
                 setName(e.target.value);
                 if (error) setError('');
               }}
-              placeholder="e.g. Ergonomic Office Chair"
-              className={inputClass}
+              placeholder="e.g. ERGONOMIC CHAIR"
+              className={`${inputClass} uppercase`}
               autoFocus
             />
           </div>
 
-          <div>
+          <div className="sm:col-span-3">
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
               Unit Amount (₹)
             </label>

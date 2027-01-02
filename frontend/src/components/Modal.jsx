@@ -8,6 +8,8 @@ export default function Modal({
   subtitle,
   children,
   maxWidth = 'max-w-lg',
+  headerClassName = 'px-6 py-4',
+  bodyClassName = 'px-6 py-5 max-h-[80vh] overflow-y-auto',
 }) {
   useEffect(() => {
     if (!isOpen) return;
@@ -37,7 +39,7 @@ export default function Modal({
       <div
         className={`w-full ${maxWidth} bg-white rounded-2xl border border-[#E5E7EB] shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150`}
       >
-        <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E5E7EB]">
+        <div className={`flex items-start justify-between gap-4 border-b border-[#E5E7EB] ${headerClassName}`}>
           <div>
             <h2
               id="modal-title"
@@ -58,7 +60,7 @@ export default function Modal({
             <X className="w-5 h-5" />
           </button>
         </div>
-        <div className="px-6 py-5 max-h-[80vh] overflow-y-auto">{children}</div>
+        <div className={bodyClassName}>{children}</div>
       </div>
     </div>
   );

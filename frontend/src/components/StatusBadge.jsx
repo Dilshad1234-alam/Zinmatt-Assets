@@ -5,7 +5,15 @@ const STATUS_STYLES = {
     pill: 'bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA]',
     dot: 'bg-[#FF6B00]',
   },
+  ASSIGNED: {
+    pill: 'bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA]',
+    dot: 'bg-[#FF6B00]',
+  },
   Available: {
+    pill: 'bg-emerald-50 text-emerald-700 border border-emerald-200/80',
+    dot: 'bg-emerald-500',
+  },
+  AVAILABLE: {
     pill: 'bg-emerald-50 text-emerald-700 border border-emerald-200/80',
     dot: 'bg-emerald-500',
   },
@@ -13,7 +21,15 @@ const STATUS_STYLES = {
     pill: 'bg-amber-50 text-amber-700 border border-amber-200/80',
     dot: 'bg-amber-500',
   },
+  REPAIR: {
+    pill: 'bg-amber-50 text-amber-700 border border-amber-200/80',
+    dot: 'bg-amber-500',
+  },
   Damaged: {
+    pill: 'bg-rose-50 text-rose-700 border border-rose-200/80',
+    dot: 'bg-rose-500',
+  },
+  DAMAGED: {
     pill: 'bg-rose-50 text-rose-700 border border-rose-200/80',
     dot: 'bg-rose-500',
   },

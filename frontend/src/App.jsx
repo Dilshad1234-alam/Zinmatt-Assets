@@ -57,6 +57,7 @@ const INITIAL_APP_STATE = {
   employeesVersion: EMPLOYEES_SCHEMA_VERSION,
   employees: employeeAllotmentsData.map(normalizeEmployee),
   masterAssets: masterAssetsData.map(normalizeMasterAsset),
+  assetUnits: [],
 };
 
 function normalizeCachedAsset(a) {
@@ -135,6 +136,7 @@ function loadInitialState() {
       handovers: Array.isArray(parsed.handovers)
         ? parsed.handovers.map(normalizeCachedHandover)
         : [],
+      assetUnits: Array.isArray(parsed.assetUnits) ? parsed.assetUnits : [],
     };
   } catch {
     return INITIAL_APP_STATE;
@@ -248,6 +250,9 @@ export default function App() {
   const [focusedEmployeeId, setFocusedEmployeeId] = useState(null);
   const [preselectedAssignEmployeeId, setPreselectedAssignEmployeeId] =
     useState('');
+  const [preselectedAssignAssetId, setPreselectedAssignAssetId] = useState('');
+  const [preselectedAssignUnitId, setPreselectedAssignUnitId] = useState('');
+  const [purchasePrefillAsset, setPurchasePrefillAsset] = useState(null);
 
   // Mirror latest authoritative state to localStorage as offline fallback cache only
   useEffect(() => {
@@ -286,6 +291,7 @@ export default function App() {
           handovers: remote.handovers,
           maintenance: remote.maintenance,
           purchases: remote.purchases,
+          assetUnits: remote.assetUnits || [],
         };
         setState(authoritativeState);
         try {
@@ -358,36 +364,57 @@ export default function App() {
     deleteTrackedAssetApi(assetId).catch(() => {});
   };
 
-  const handleSaveMasterAsset = (savedItem) => {
+  const handleSaveMasterAsset = (savedItem, previousId = '') => {
     const normalized = normalizeMasterAsset(savedItem);
-    const existsBefore = state.masterAssets.some((m) => m.id === normalized.id);
+    const matchId = toUpperClean(previousId || normalized.id);
+    const existsBefore = state.masterAssets.some((m) => m.id === matchId);
     setState((prev) => {
-      const exists = prev.masterAssets.some((m) => m.id === normalized.id);
+      const exists = prev.masterAssets.some((m) => m.id === matchId);
       return {
         ...prev,
         masterAssets: exists
-          ? prev.masterAssets.map((m) =>
-              m.id === normalized.id ? normalized : m
-            )
+          ? prev.masterAssets.map((m) => (m.id === matchId ? normalized : m))
           : [...prev.masterAssets, normalized],
       };
     });
-    saveMasterAssetApi(normalized, existsBefore)
-      .then((saved) => {
-        setState((prev) => ({
-          ...prev,
-          masterAssets: prev.masterAssets.map((m) =>
-            m.id === saved.id ? saved : m
-          ),
-        }));
+    saveMasterAssetApi(normalized, existsBefore, matchId)
+      .then((res) => {
+        const saved = res.masterAsset;
+        setState((prev) => {
+          let nextUnits = prev.assetUnits || [];
+          if (Array.isArray(res.units)) {
+            const targetCode = toUpperClean(saved.assetId || saved.id);
+            nextUnits = [
+              ...nextUnits.filter(
+                (u) =>
+                  toUpperClean(u.assetId) !== targetCode &&
+                  toUpperClean(u.assetId) !== matchId
+              ),
+              ...res.units,
+            ];
+          } else if (Array.isArray(res.createdUnits) && res.createdUnits.length > 0) {
+            nextUnits = [...nextUnits, ...res.createdUnits];
+          }
+          return {
+            ...prev,
+            masterAssets: prev.masterAssets.map((m) =>
+              m.id === normalized.id || m.id === matchId ? saved : m
+            ),
+            assetUnits: nextUnits,
+          };
+        });
       })
       .catch(() => {});
   };
 
   const handleDeleteMasterAsset = (masterId) => {
+    const code = toUpperClean(masterId);
     setState((prev) => ({
       ...prev,
       masterAssets: prev.masterAssets.filter((m) => m.id !== masterId),
+      assetUnits: (prev.assetUnits || []).filter(
+        (u) => toUpperClean(u.assetId) !== code
+      ),
     }));
     deleteMasterAssetApi(masterId).catch(() => {});
   };
@@ -501,156 +528,119 @@ export default function App() {
       .catch(() => {});
   };
 
-  const handleAssignStockToEmployee = (payload) => {
+  const handleAssignStockToEmployee = async (payload) => {
     const qtyToAssign = Math.max(1, Number(payload.qty) || 1);
-    const tempHandoverId = `HO-${Date.now()}`;
+    const assetCode = toUpperClean(payload.assetId || payload.masterAssetId);
     const assetName = toUpperClean(
       payload.assetName || payload.model || payload.masterAssetName || ''
     );
-    const categoryLabel = toUpperClean(payload.category || '');
     const cleanEmployeeName = toUpperClean(payload.employeeName);
     const cleanNotes = toUpperClean(payload.notes);
+    const requestedUnitIds = Array.isArray(payload.unitIds)
+      ? payload.unitIds.map(toUpperClean).filter(Boolean)
+      : payload.unitId
+      ? [toUpperClean(payload.unitId)]
+      : [];
+
+    // Authoritative server-side atomic lock (enforces 409 double-assignment block)
+    const res = await assignStockToEmployeeApi({
+      ...payload,
+      assetId: assetCode,
+      masterAssetId: assetCode,
+      employeeName: cleanEmployeeName,
+      assetName,
+      unitIds: requestedUnitIds,
+      notes: cleanNotes,
+      qty: qtyToAssign,
+    });
 
     setState((prev) => {
-      const matchedMaster = payload.masterAssetId
-        ? prev.masterAssets.find((m) => m.id === payload.masterAssetId) || null
-        : findMatchingMasterAsset(prev.masterAssets, {
-            categoryLabel,
-            itemName: assetName,
-          });
-
-      let deductedMasterName = '';
-      const nextMasterAssets = prev.masterAssets.map((m) => {
-        if (!matchedMaster || m.id !== matchedMaster.id) return m;
-        const currentStock = Number(m.stock) || 0;
-        if (currentStock <= 0) return m;
-        deductedMasterName = m.name;
-        return normalizeMasterAsset({
-          ...m,
-          stock: Math.max(0, currentStock - qtyToAssign),
-        });
-      });
-
-      const mappedCatKey =
-        mapMasterNameToCategoryKey(categoryLabel) ||
-        mapMasterNameToCategoryKey(assetName);
-
-      const nextEmployees = prev.employees.map((emp) => {
-        if (emp.id !== payload.employeeId) return emp;
-        const norm = normalizeEmployee(emp);
-        const nextAssets = { ...norm.assets };
-
-        if (mappedCatKey) {
-          const existing = nextAssets[mappedCatKey];
-          if (existing) {
-            nextAssets[mappedCatKey] = {
-              ...existing,
-              qty: (Number(existing.qty) || 1) + qtyToAssign,
-              model: existing.model
-                .toLowerCase()
-                .includes(assetName.toLowerCase())
-                ? existing.model
-                : `${existing.model}, ${assetName}`,
-              inUse: true,
-            };
-          } else {
-            nextAssets[mappedCatKey] = {
-              model: assetName,
-              qty: qtyToAssign,
-              inUse: true,
-            };
-          }
-        } else {
-          nextAssets.custom = [
-            ...(nextAssets.custom || []),
-            {
-              id: `CUS-${Date.now()}`,
-              category: categoryLabel || 'ASSET',
-              model: assetName,
-              qty: qtyToAssign,
-              code: '',
-              inUse: true,
-            },
-          ];
-        }
-        return normalizeEmployee({ ...norm, assets: nextAssets });
-      });
-
-      const noteParts = [];
-      if (qtyToAssign > 1) noteParts.push(`QTY: ${qtyToAssign}`);
-      if (categoryLabel) noteParts.push(`CATEGORY: ${categoryLabel}`);
-      if (deductedMasterName) {
-        noteParts.push(`STOCK UPDATED (${toUpperClean(deductedMasterName)})`);
+      const lockedMap = new Map(
+        (res.lockedUnits || []).map((u) => [u.unitId, u])
+      );
+      const existingIds = new Set((prev.assetUnits || []).map((u) => u.unitId));
+      const updatedUnits = (prev.assetUnits || []).map((u) =>
+        lockedMap.has(u.unitId) ? lockedMap.get(u.unitId) : u
+      );
+      for (const u of res.lockedUnits || []) {
+        if (!existingIds.has(u.unitId)) updatedUnits.push(u);
       }
-      if (cleanNotes) noteParts.push(cleanNotes);
-
-      const handoverRecord = {
-        id: tempHandoverId,
-        date: payload.date || getTodayISO(),
-        action: 'Assign asset',
-        employeeId: payload.employeeId,
-        employeeName: cleanEmployeeName,
-        assetId: matchedMaster?.id || '',
-        assetName,
-        qty: qtyToAssign,
-        notes: noteParts.join(' · '),
-      };
 
       return {
         ...prev,
-        employees: nextEmployees,
-        masterAssets: nextMasterAssets,
-        handovers: [handoverRecord, ...prev.handovers],
+        employees: res.employee
+          ? prev.employees.map((e) =>
+              e.id === res.employee.id ? res.employee : e
+            )
+          : prev.employees,
+        masterAssets: res.masterAsset
+          ? prev.masterAssets.map((m) =>
+              m.id === res.masterAsset.id ? res.masterAsset : m
+            )
+          : prev.masterAssets,
+        assetUnits: updatedUnits,
+        handovers: res.handover
+          ? [res.handover, ...prev.handovers]
+          : prev.handovers,
       };
     });
 
-    assignStockToEmployeeApi({
-      ...payload,
-      employeeName: cleanEmployeeName,
-      assetName,
-      category: categoryLabel,
-      notes: cleanNotes,
-      qty: qtyToAssign,
-    })
-      .then((res) => {
+    // Silent background reconciliation with authoritative MongoDB state
+    fetchAppState()
+      .then((remote) => {
         setState((prev) => ({
           ...prev,
-          employees: res.employee
-            ? prev.employees.map((e) =>
-                e.id === res.employee.id ? res.employee : e
-              )
-            : prev.employees,
-          masterAssets: res.masterAsset
-            ? prev.masterAssets.map((m) =>
-                m.id === res.masterAsset.id ? res.masterAsset : m
-              )
-            : prev.masterAssets,
-          handovers: res.handover
-            ? prev.handovers.map((h) =>
-                h.id === tempHandoverId ? res.handover : h
-              )
-            : prev.handovers,
+          employees: remote.employees,
+          masterAssets: remote.masterAssets,
+          assets: remote.assets,
+          handovers: remote.handovers,
+          maintenance: remote.maintenance,
+          purchases: remote.purchases,
+          assetUnits: remote.assetUnits || [],
         }));
       })
       .catch(() => {});
+
+    return res;
   };
 
   const handleReturnAllottedItem = (payload) => {
     const qtyToReturn = Math.max(1, Number(payload.qty) || 1);
     const tempHandoverId = `HO-${Date.now()}`;
-    const previewMatch = incrementMasterInventoryStock(state.masterAssets, {
+    const returnStatus = ['AVAILABLE', 'REPAIR', 'DAMAGED'].includes(
+      toUpperClean(payload.returnStatus)
+    )
+      ? toUpperClean(payload.returnStatus)
+      : 'AVAILABLE';
+    const unitIdSet = new Set(
+      (Array.isArray(payload.unitIds)
+        ? payload.unitIds
+        : payload.unitId
+        ? [payload.unitId]
+        : []
+      )
+        .map(toUpperClean)
+        .filter(Boolean)
+    );
+
+    const previewMatch = findMatchingMasterAsset(state.masterAssets, {
       categoryKey: payload.categoryKey || '',
       categoryLabel: payload.categoryLabel || '',
       itemName: payload.model || '',
-      qty: qtyToReturn,
     });
 
     setState((prev) => {
-      const stockResult = incrementMasterInventoryStock(prev.masterAssets, {
-        categoryKey: payload.categoryKey || '',
-        categoryLabel: payload.categoryLabel || '',
-        itemName: payload.model || '',
-        qty: qtyToReturn,
+      const nextAssetUnits = (prev.assetUnits || []).map((u) => {
+        if (!unitIdSet.has(toUpperClean(u.unitId))) return u;
+        return {
+          ...u,
+          status: returnStatus,
+          assignedToEmployeeId: null,
+          assignedToEmployeeName: '',
+          assignedDate: '',
+          location: returnStatus === 'AVAILABLE' ? 'STOCK' : 'MAINTENANCE',
+          notes: toUpperClean(payload.notes),
+        };
       });
 
       const nextEmployees = prev.employees.map((emp) => {
@@ -680,6 +670,27 @@ export default function App() {
           nextAssets.additional = (nextAssets.additional || []).filter(
             (_, idx) => idx !== payload.additionalIdx
           );
+        } else if (payload.kind === 'unit') {
+          const mappedKey =
+            payload.categoryKey ||
+            mapMasterNameToCategoryKey(payload.categoryLabel || payload.model);
+          if (mappedKey && nextAssets[mappedKey]) {
+            const current = nextAssets[mappedKey];
+            const remaining = (Number(current.qty) || 1) - qtyToReturn;
+            nextAssets[mappedKey] =
+              remaining > 0 ? { ...current, qty: remaining } : null;
+          } else if (Array.isArray(nextAssets.custom)) {
+            nextAssets.custom = nextAssets.custom
+              .map((c) => {
+                const matches =
+                  unitIdSet.has(toUpperClean(c.id)) ||
+                  unitIdSet.has(toUpperClean(c.code));
+                if (!matches) return c;
+                const remaining = (Number(c.qty) || 1) - qtyToReturn;
+                return remaining > 0 ? { ...c, qty: remaining } : null;
+              })
+              .filter(Boolean);
+          }
         }
 
         const updated = normalizeEmployee({ ...norm, assets: nextAssets });
@@ -693,12 +704,14 @@ export default function App() {
         return updated;
       });
 
+      const unitListStr = [...unitIdSet].join(', ');
       const noteParts = [];
+      if (unitListStr) noteParts.push(`UNITS: ${unitListStr}`);
       if (qtyToReturn > 1) noteParts.push(`QTY: ${qtyToReturn}`);
       noteParts.push(
-        `ADDED TO STOCK (${toUpperClean(stockResult.matchedName)}${
-          stockResult.createdNew ? ' — NEW ENTRY' : ''
-        })`
+        `STATUS: ${returnStatus} (${toUpperClean(
+          previewMatch?.name || payload.categoryLabel || payload.model
+        )})`
       );
       if (payload.notes) noteParts.push(toUpperClean(payload.notes));
 
@@ -706,8 +719,12 @@ export default function App() {
         id: tempHandoverId,
         date: payload.date || getTodayISO(),
         action: 'Return asset',
-        assetId: stockResult.matchedId,
-        assetName: toUpperClean(`${payload.categoryLabel} — ${payload.model}`),
+        assetId: toUpperClean(payload.assetId || previewMatch?.id || ''),
+        assetName: toUpperClean(
+          unitListStr
+            ? `${payload.categoryLabel || payload.model} (${unitListStr})`
+            : `${payload.categoryLabel} — ${payload.model}`
+        ),
         employeeName: toUpperClean(payload.employeeName),
         notes: noteParts.join(' · '),
       };
@@ -715,51 +732,104 @@ export default function App() {
       return {
         ...prev,
         employees: nextEmployees,
-        masterAssets: stockResult.nextMasterAssets,
+        assetUnits: nextAssetUnits,
         handovers: [handoverRecord, ...prev.handovers],
       };
     });
 
     returnAllottedToStockApi(payload)
       .then((res) => {
-        setState((prev) => ({
-          ...prev,
-          employees: res.employee
-            ? prev.employees.map((e) =>
-                e.id === res.employee.id ? res.employee : e
-              )
-            : prev.employees,
-          masterAssets: res.masterAsset
-            ? prev.masterAssets.some((m) => m.id === res.masterAsset.id)
-              ? prev.masterAssets.map((m) =>
-                  m.id === res.masterAsset.id ? res.masterAsset : m
+        setState((prev) => {
+          const releasedMap = new Map(
+            (res.releasedUnits || []).map((u) => [u.unitId, u])
+          );
+          const existingUnitIds = new Set(
+            (prev.assetUnits || []).map((u) => u.unitId)
+          );
+          const nextUnits = (prev.assetUnits || []).map((u) =>
+            releasedMap.has(u.unitId) ? releasedMap.get(u.unitId) : u
+          );
+          for (const u of res.releasedUnits || []) {
+            if (!existingUnitIds.has(u.unitId)) nextUnits.push(u);
+          }
+
+          return {
+            ...prev,
+            employees: res.employee
+              ? prev.employees.map((e) =>
+                  e.id === res.employee.id ? res.employee : e
                 )
-              : [...prev.masterAssets, res.masterAsset]
-            : prev.masterAssets,
-          handovers: res.handover
-            ? prev.handovers.map((h) =>
-                h.id === tempHandoverId ? res.handover : h
-              )
-            : prev.handovers,
-        }));
+              : prev.employees,
+            masterAssets: res.masterAsset
+              ? prev.masterAssets.some((m) => m.id === res.masterAsset.id)
+                ? prev.masterAssets.map((m) =>
+                    m.id === res.masterAsset.id ? res.masterAsset : m
+                  )
+                : [...prev.masterAssets, res.masterAsset]
+              : prev.masterAssets,
+            assetUnits: nextUnits,
+            maintenance: res.maintenanceLog
+              ? [res.maintenanceLog, ...prev.maintenance]
+              : prev.maintenance,
+            handovers: res.handover
+              ? prev.handovers.map((h) =>
+                  h.id === tempHandoverId ? res.handover : h
+                )
+              : prev.handovers,
+          };
+        });
+
+        // Silent background reconciliation with authoritative MongoDB state
+        fetchAppState()
+          .then((remote) => {
+            setState((prev) => ({
+              ...prev,
+              employees: remote.employees,
+              masterAssets: remote.masterAssets,
+              assets: remote.assets,
+              handovers: remote.handovers,
+              maintenance: remote.maintenance,
+              purchases: remote.purchases,
+              assetUnits: remote.assetUnits || [],
+            }));
+          })
+          .catch(() => {});
       })
       .catch(() => {});
 
     return {
-      matchedId: previewMatch.matchedId,
-      matchedName: previewMatch.matchedName,
-      createdNew: previewMatch.createdNew,
+      matchedId: previewMatch?.id || '',
+      matchedName: previewMatch?.name || '',
+      createdNew: false,
     };
   };
 
   const handleMarkItemDamaged = (payload) => {
     const tempMaintId = `MNT-${Date.now()}`;
+    const targetUnitId = toUpperClean(payload.unitId);
+    const unitStatus =
+      String(payload.status || '').toLowerCase() === 'repair'
+        ? 'REPAIR'
+        : 'DAMAGED';
+
     setState((prev) => {
       const matchedMaster = findMatchingMasterAsset(prev.masterAssets, {
         categoryKey: payload.categoryKey || '',
         categoryLabel: payload.categoryLabel || '',
         itemName: payload.model || '',
       });
+
+      const nextAssetUnits = targetUnitId
+        ? (prev.assetUnits || []).map((u) =>
+            toUpperClean(u.unitId) === targetUnitId
+              ? {
+                  ...u,
+                  status: unitStatus,
+                  notes: toUpperClean(payload.issue || payload.notes),
+                }
+              : u
+          )
+        : prev.assetUnits;
 
       const nextEmployees = prev.employees.map((emp) => {
         if (emp.id !== payload.employeeId) return emp;
@@ -778,6 +848,17 @@ export default function App() {
               ...current,
               model: ensureDamageTag(current.model),
               inUse: payload.removeFromActiveUse ? false : current.inUse,
+            };
+          }
+        } else if (payload.kind === 'unit') {
+          const mappedKey =
+            payload.categoryKey ||
+            mapMasterNameToCategoryKey(payload.categoryLabel || payload.model);
+          if (mappedKey && nextAssets[mappedKey]) {
+            nextAssets[mappedKey] = {
+              ...nextAssets[mappedKey],
+              model: ensureDamageTag(nextAssets[mappedKey].model),
+              inUse: false,
             };
           }
         } else if (payload.kind === 'custom' && payload.customId) {
@@ -810,14 +891,20 @@ export default function App() {
       const maintenanceRecord = {
         id: tempMaintId,
         date: payload.date || getTodayISO(),
-        assetId: matchedMaster?.id || payload.employeeId,
-        assetName: toUpperClean(`${payload.categoryLabel} — ${payload.model}`),
+        assetId: toUpperClean(
+          payload.assetId || matchedMaster?.id || payload.employeeId
+        ),
+        assetName: toUpperClean(
+          targetUnitId
+            ? `${payload.categoryLabel || payload.model} (${targetUnitId})`
+            : `${payload.categoryLabel} — ${payload.model}`
+        ),
         employeeId: toUpperClean(payload.employeeId),
         employeeName: toUpperClean(payload.employeeName),
         source: 'employee-allotment',
         targetKind: payload.kind || '',
         targetCategoryKey: payload.categoryKey || '',
-        targetCustomId: payload.customId || '',
+        targetCustomId: toUpperClean(payload.customId || targetUnitId),
         issue: toUpperClean(
           payload.issue || `${payload.categoryLabel} DAMAGED (${payload.model})`
         ),
@@ -829,6 +916,7 @@ export default function App() {
       return {
         ...prev,
         employees: nextEmployees,
+        assetUnits: nextAssetUnits,
         maintenance: [maintenanceRecord, ...prev.maintenance],
       };
     });
@@ -842,6 +930,11 @@ export default function App() {
                 e.id === res.employee.id ? res.employee : e
               )
             : prev.employees,
+          assetUnits: res.updatedUnit
+            ? (prev.assetUnits || []).map((u) =>
+                u.unitId === res.updatedUnit.unitId ? res.updatedUnit : u
+              )
+            : prev.assetUnits,
           maintenance: res.maintenanceLog
             ? prev.maintenance.map((m) =>
                 m.id === tempMaintId ? res.maintenanceLog : m
@@ -1037,6 +1130,7 @@ export default function App() {
   const handleAddPurchase = (purchase) => {
     const cleanPurchase = {
       ...purchase,
+      assetId: toUpperClean(purchase.assetId),
       item: toUpperClean(purchase.item),
       vendor: toUpperClean(purchase.vendor),
       notes: toUpperClean(purchase.notes),
@@ -1045,7 +1139,9 @@ export default function App() {
     const newPurchase = {
       id: tempId,
       ...cleanPurchase,
-      total: (Number(cleanPurchase.quantity) || 1) * (Number(cleanPurchase.unitCost) || 0),
+      total:
+        (Number(cleanPurchase.quantity) || 1) *
+        (Number(cleanPurchase.unitCost) || 0),
     };
     setState((prev) => ({
       ...prev,
@@ -1053,11 +1149,35 @@ export default function App() {
     }));
 
     createPurchaseApi(cleanPurchase)
-      .then((saved) => {
-        setState((prev) => ({
-          ...prev,
-          purchases: prev.purchases.map((p) => (p.id === tempId ? saved : p)),
-        }));
+      .then((res) => {
+        setState((prev) => {
+          let nextMasters = prev.masterAssets;
+          if (res.masterAsset) {
+            const exists = prev.masterAssets.some(
+              (m) => m.id === res.masterAsset.id
+            );
+            nextMasters = exists
+              ? prev.masterAssets.map((m) =>
+                  m.id === res.masterAsset.id ? res.masterAsset : m
+                )
+              : [...prev.masterAssets, res.masterAsset];
+          }
+          const existingUnitIds = new Set(
+            (prev.assetUnits || []).map((u) => u.unitId)
+          );
+          const addedUnits = (res.createdUnits || []).filter(
+            (u) => !existingUnitIds.has(u.unitId)
+          );
+
+          return {
+            ...prev,
+            purchases: prev.purchases.map((p) =>
+              p.id === tempId ? res.purchase : p
+            ),
+            masterAssets: nextMasters,
+            assetUnits: [...(prev.assetUnits || []), ...addedUnits],
+          };
+        });
       })
       .catch(() => {});
   };
@@ -1122,6 +1242,18 @@ export default function App() {
   const handleQuickAssignEmployee = (employeeId) => {
     setPreselectedAssignEmployeeId(employeeId || '');
     setActivePage('handover');
+  };
+
+  const handleQuickAssignUnit = (assetId, unitId = '') => {
+    setPreselectedAssignAssetId(assetId || '');
+    setPreselectedAssignUnitId(unitId || '');
+    setActivePage('handover');
+  };
+
+  const handleGoToPurchases = (masterAsset = null) => {
+    setPurchasePrefillAsset(masterAsset || null);
+    setActivePage('purchases');
+    setAddPurchaseOpen(true);
   };
 
   const headerCtaConfig = {
@@ -1198,13 +1330,17 @@ export default function App() {
             <Employees
               employees={state.employees}
               assets={state.assets}
+              masterAssets={state.masterAssets}
+              assetUnits={state.assetUnits}
               activeFilter={employeeFilter}
               onChangeFilter={setEmployeeFilter}
               onUpdateEmployee={handleUpdateEmployee}
               onDeleteEmployee={handleDeleteEmployee}
+              onAssignUnit={handleAssignStockToEmployee}
               onReturnAllottedItem={handleReturnAllottedItem}
               onMarkItemDamaged={handleMarkItemDamaged}
               onQuickAssignEmployee={handleQuickAssignEmployee}
+              onGoToPurchases={handleGoToPurchases}
               focusedEmployeeId={focusedEmployeeId}
               onClearFocusedEmployee={() => setFocusedEmployeeId(null)}
             />
@@ -1213,12 +1349,16 @@ export default function App() {
           {activePage === 'assets' && (
             <AllAssets
               masterAssets={state.masterAssets}
+              assetUnits={state.assetUnits}
               employees={state.employees}
               onSaveMasterAsset={handleSaveMasterAsset}
               onDeleteMasterAsset={handleDeleteMasterAsset}
               onUpdateEmployee={handleUpdateEmployee}
               onReturnAllottedItem={handleReturnAllottedItem}
               onMarkItemDamaged={handleMarkItemDamaged}
+              onInspectEmployee={handleInspectEmployee}
+              onQuickAssignUnit={handleQuickAssignUnit}
+              onGoToPurchases={handleGoToPurchases}
               locationFilter={masterLocationFilter}
               onChangeLocationFilter={setMasterLocationFilter}
               isMasterModalOpen={masterModalOpen}
@@ -1238,15 +1378,23 @@ export default function App() {
             <AssignReturn
               assets={state.assets}
               masterAssets={state.masterAssets}
+              assetUnits={state.assetUnits}
               employees={state.employees}
               handovers={state.handovers}
               onSaveHandover={handleSaveHandover}
               onAssignStockToEmployee={handleAssignStockToEmployee}
               onReturnAllottedItem={handleReturnAllottedItem}
+              onGoToPurchases={handleGoToPurchases}
               preselectedAssignEmployeeId={preselectedAssignEmployeeId}
               onConsumePreselectedAssignEmployee={() =>
                 setPreselectedAssignEmployeeId('')
               }
+              preselectedAssignAssetId={preselectedAssignAssetId}
+              preselectedAssignUnitId={preselectedAssignUnitId}
+              onConsumePreselectedAssignAsset={() => {
+                setPreselectedAssignAssetId('');
+                setPreselectedAssignUnitId('');
+              }}
             />
           )}
 
@@ -1269,6 +1417,9 @@ export default function App() {
           {activePage === 'purchases' && (
             <Purchases
               purchases={state.purchases}
+              masterAssets={state.masterAssets}
+              prefillAsset={purchasePrefillAsset}
+              onConsumePrefillAsset={() => setPurchasePrefillAsset(null)}
               onAddPurchase={handleAddPurchase}
               onUpdatePurchase={handleUpdatePurchase}
               onDeletePurchase={handleDeletePurchase}

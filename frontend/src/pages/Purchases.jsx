@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ShoppingCart, Plus, Pencil, Trash2 } from 'lucide-react';
+import { ShoppingCart, Plus, Pencil, Trash2, CheckCircle2 } from 'lucide-react';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import { getTodayISO } from '../data/seedData';
@@ -7,6 +7,9 @@ import { formatDisplayDate, formatINR, toUpperClean } from '../utils/formatters'
 
 export default function Purchases({
   purchases,
+  masterAssets = [],
+  prefillAsset = null,
+  onConsumePrefillAsset,
   onAddPurchase,
   onUpdatePurchase,
   onDeletePurchase,
@@ -17,6 +20,7 @@ export default function Purchases({
   const [editingPurchase, setEditingPurchase] = useState(null);
   const [purchaseToDelete, setPurchaseToDelete] = useState(null);
 
+  const [linkedAssetId, setLinkedAssetId] = useState('');
   const [date, setDate] = useState(() => getTodayISO());
   const [item, setItem] = useState('');
   const [vendor, setVendor] = useState('');
@@ -29,6 +33,7 @@ export default function Purchases({
 
   useEffect(() => {
     if (editingPurchase) {
+      setLinkedAssetId('');
       setDate(editingPurchase.date || getTodayISO());
       setItem(editingPurchase.item || '');
       setVendor(editingPurchase.vendor || '');
@@ -37,15 +42,24 @@ export default function Purchases({
       setNotes(editingPurchase.notes || '');
       setError('');
     } else if (isModalOpen) {
+      const preCode = prefillAsset
+        ? toUpperClean(prefillAsset.assetId || prefillAsset.id)
+        : '';
+      setLinkedAssetId(preCode);
       setDate(getTodayISO());
-      setItem('');
+      setItem(prefillAsset ? toUpperClean(prefillAsset.name) : '');
       setVendor('');
       setQuantity('1');
-      setUnitCost('');
+      setUnitCost(
+        prefillAsset && Number(prefillAsset.unitAmount) > 0
+          ? String(prefillAsset.unitAmount)
+          : ''
+      );
       setNotes('');
       setError('');
+      if (prefillAsset) onConsumePrefillAsset?.();
     }
-  }, [isModalOpen, editingPurchase]);
+  }, [isModalOpen, editingPurchase, prefillAsset, onConsumePrefillAsset]);
 
   const totalSpend = purchases.reduce(
     (sum, p) => sum + (Number(p.quantity) || 0) * (Number(p.unitCost) || 0),
@@ -86,6 +100,7 @@ export default function Purchases({
 
     const payload = {
       date: date || getTodayISO(),
+      assetId: linkedAssetId || '',
       item: trimmedItem,
       vendor: trimmedVendor,
       quantity: qty,
@@ -255,6 +270,54 @@ export default function Purchases({
             </div>
           )}
 
+          {!editingPurchase && (
+            <div className="px-3.5 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <span>
+                Saving a purchase automatically adds stock to{' '}
+                <strong>Master Inventory</strong> and generates new{' '}
+                <strong>AVAILABLE</strong> unique Unit IDs ready for assignment.
+              </span>
+            </div>
+          )}
+
+          {!editingPurchase && masterAssets.length > 0 && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Link to Existing Asset (MA-XX)
+              </label>
+              <select
+                value={linkedAssetId}
+                onChange={(e) => {
+                  const code = e.target.value;
+                  setLinkedAssetId(code);
+                  const found = masterAssets.find(
+                    (m) => toUpperClean(m.assetId || m.id) === code
+                  );
+                  if (found) {
+                    setItem(toUpperClean(found.name));
+                    if (!unitCost && Number(found.unitAmount) > 0) {
+                      setUnitCost(String(found.unitAmount));
+                    }
+                  }
+                }}
+                className={inputClass}
+              >
+                <option value="">
+                  Auto-match by item name (or create new MA-XX)
+                </option>
+                {masterAssets.map((m) => {
+                  const code = toUpperClean(m.assetId || m.id);
+                  return (
+                    <option key={code} value={code}>
+                      {code} · {toUpperClean(m.name)}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -295,6 +358,54 @@ export default function Purchases({
               autoFocus
             />
           </div>
+
+          {!editingPurchase && (
+            <div className="px-3.5 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <span>
+                Saving a purchase automatically adds stock to{' '}
+                <strong>Master Inventory</strong> and generates new{' '}
+                <strong>AVAILABLE</strong> unique Unit IDs ready for assignment.
+              </span>
+            </div>
+          )}
+
+          {!editingPurchase && masterAssets.length > 0 && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Link to Existing Asset (MA-XX)
+              </label>
+              <select
+                value={linkedAssetId}
+                onChange={(e) => {
+                  const code = e.target.value;
+                  setLinkedAssetId(code);
+                  const found = masterAssets.find(
+                    (m) => toUpperClean(m.assetId || m.id) === code
+                  );
+                  if (found) {
+                    setItem(toUpperClean(found.name));
+                    if (!unitCost && Number(found.unitAmount) > 0) {
+                      setUnitCost(String(found.unitAmount));
+                    }
+                  }
+                }}
+                className={inputClass}
+              >
+                <option value="">
+                  Auto-match by item name (or create new MA-XX)
+                </option>
+                {masterAssets.map((m) => {
+                  const code = toUpperClean(m.assetId || m.id);
+                  return (
+                    <option key={code} value={code}>
+                      {code} · {toUpperClean(m.name)}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>

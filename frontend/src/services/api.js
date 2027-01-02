@@ -10,7 +10,7 @@ async function request(path, options = {}) {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(
     () => controller.abort(),
-    options.timeoutMs || 10000
+    options.timeoutMs || 20000
   );
 
   try {
@@ -32,9 +32,14 @@ async function request(path, options = {}) {
     }
 
     if (!response.ok) {
-      throw new Error(
-        payload?.error || payload?.details || `HTTP ${response.status}`
-      );
+      const msg =
+        payload?.error ||
+        payload?.message ||
+        payload?.details ||
+        (response.status >= 500
+          ? `Server error (HTTP ${response.status}) — please ensure the backend server is running.`
+          : `HTTP ${response.status}`);
+      throw new Error(msg);
     }
 
     return payload;
@@ -46,8 +51,10 @@ async function request(path, options = {}) {
 // --- Mappers between MongoDB documents and UI state ---
 
 export function fromApiMasterAsset(doc) {
+  const code = toUpperClean(doc.assetId || doc.code || doc.id);
   return normalizeMasterAsset({
-    id: doc.id,
+    id: code,
+    assetId: code,
     name: doc.name,
     aBlock: doc.aOffice ?? doc.aBlock ?? 0,
     bBlock: doc.bOffice ?? doc.bBlock ?? 0,
@@ -61,8 +68,10 @@ export function fromApiMasterAsset(doc) {
 
 export function toApiMasterAsset(item) {
   const norm = normalizeMasterAsset(item);
+  const code = toUpperClean(norm.assetId || norm.id);
   return {
-    id: norm.id,
+    id: code,
+    assetId: code,
     name: norm.name,
     aOffice: norm.aBlock,
     bOffice: norm.bBlock,
@@ -150,6 +159,25 @@ export function fromApiPurchase(doc) {
   };
 }
 
+export function fromApiAssetUnit(doc) {
+  if (!doc) return null;
+  return {
+    id: String(doc._id || doc.unitId),
+    unitId: toUpperClean(doc.unitId),
+    assetId: toUpperClean(doc.assetId),
+    assetName: toUpperClean(doc.assetName),
+    status: toUpperClean(doc.status || 'AVAILABLE') || 'AVAILABLE',
+    assignedToEmployeeId: doc.assignedToEmployeeId
+      ? toUpperClean(doc.assignedToEmployeeId)
+      : null,
+    assignedToEmployeeName: toUpperClean(doc.assignedToEmployeeName),
+    assignedDate: String(doc.assignedDate || '').trim(),
+    location: toUpperClean(doc.location || 'STOCK') || 'STOCK',
+    modelDetail: toUpperClean(doc.modelDetail),
+    notes: toUpperClean(doc.notes),
+  };
+}
+
 export function normalizeApiState(apiState) {
   return {
     employees: Array.isArray(apiState?.employees)
@@ -169,6 +197,9 @@ export function normalizeApiState(apiState) {
       : [],
     purchases: Array.isArray(apiState?.purchases)
       ? apiState.purchases.map(fromApiPurchase)
+      : [],
+    assetUnits: Array.isArray(apiState?.assetUnits)
+      ? apiState.assetUnits.map(fromApiAssetUnit).filter(Boolean)
       : [],
   };
 }
@@ -214,10 +245,11 @@ export async function deleteEmployeeApi(id) {
   });
 }
 
-export async function saveMasterAssetApi(item, isExisting) {
+export async function saveMasterAssetApi(item, isExisting, previousId = '') {
   const payload = toApiMasterAsset(item);
+  const targetId = toUpperClean(previousId || payload.id);
   const doc = isExisting
-    ? await request(`/master-assets/${encodeURIComponent(payload.id)}`, {
+    ? await request(`/master-assets/${encodeURIComponent(targetId)}`, {
         method: 'PUT',
         body: JSON.stringify(payload),
       })
@@ -225,7 +257,15 @@ export async function saveMasterAssetApi(item, isExisting) {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-  return fromApiMasterAsset(doc);
+  return {
+    masterAsset: fromApiMasterAsset(doc),
+    createdUnits: Array.isArray(doc.createdUnits)
+      ? doc.createdUnits.map(fromApiAssetUnit).filter(Boolean)
+      : null,
+    units: Array.isArray(doc.units)
+      ? doc.units.map(fromApiAssetUnit).filter(Boolean)
+      : null,
+  };
 }
 
 export async function deleteMasterAssetApi(id) {
@@ -276,6 +316,9 @@ export async function assignStockToEmployeeApi(payload) {
   return {
     employee: res.employee ? normalizeEmployee(res.employee) : null,
     masterAsset: res.masterAsset ? fromApiMasterAsset(res.masterAsset) : null,
+    lockedUnits: Array.isArray(res.lockedUnits)
+      ? res.lockedUnits.map(fromApiAssetUnit).filter(Boolean)
+      : [],
     handover: res.handover ? fromApiHandover(res.handover) : null,
   };
 }
@@ -294,6 +337,12 @@ export async function returnAllottedToStockApi(payload) {
       ? fromApiTrackedAsset(res.trackedAsset)
       : null,
     masterAsset: res.masterAsset ? fromApiMasterAsset(res.masterAsset) : null,
+    releasedUnits: Array.isArray(res.releasedUnits)
+      ? res.releasedUnits.map(fromApiAssetUnit).filter(Boolean)
+      : [],
+    maintenanceLog: res.maintenanceLog
+      ? fromApiMaintenance(res.maintenanceLog)
+      : null,
     handover: res.handover ? fromApiHandover(res.handover) : null,
   };
 }
@@ -353,6 +402,7 @@ export async function markItemDamagedApi(payload) {
   });
   return {
     employee: res.employee ? normalizeEmployee(res.employee) : null,
+    updatedUnit: res.updatedUnit ? fromApiAssetUnit(res.updatedUnit) : null,
     maintenanceLog: res.maintenanceLog
       ? fromApiMaintenance(res.maintenanceLog)
       : null,
@@ -360,14 +410,21 @@ export async function markItemDamagedApi(payload) {
 }
 
 export async function createPurchaseApi(purchase) {
-  const doc = await request('/purchases', {
+  const res = await request('/purchases', {
     method: 'POST',
     body: JSON.stringify({
       ...purchase,
       invoiceNotes: purchase.notes || '',
     }),
   });
-  return fromApiPurchase(doc);
+  return {
+    purchase: fromApiPurchase(res.purchase || res),
+    masterAsset: res.masterAsset ? fromApiMasterAsset(res.masterAsset) : null,
+    createdUnits: Array.isArray(res.createdUnits)
+      ? res.createdUnits.map(fromApiAssetUnit).filter(Boolean)
+      : [],
+    createdNewMaster: Boolean(res.createdNewMaster),
+  };
 }
 
 export async function updatePurchaseApi(id, updates) {

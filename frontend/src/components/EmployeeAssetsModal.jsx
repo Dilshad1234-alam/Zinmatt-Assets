@@ -1,53 +1,28 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Smartphone,
-  BatteryCharging,
-  Laptop,
-  PlugZap,
-  Mouse,
-  Square,
-  Headphones,
-  Keyboard,
-  Printer,
-  PenTool,
   Package,
   PackagePlus,
   Phone,
-  Pencil,
-  Trash2,
   Plus,
   Check,
   X,
   AlertTriangle,
-  Sparkles,
   RotateCcw,
   CheckCircle2,
   Copy,
+  Layers,
+  ShoppingCart,
 } from 'lucide-react';
 import Modal from './Modal';
 import StatusBadge from './StatusBadge';
 import { getTodayISO } from '../data/seedData';
 import {
   ALLOTMENT_CATEGORIES,
-  getEmployeeAllottedCount,
   hasEmployeeDamageFlag,
   normalizeEmployee,
   splitEmployeeNameAndTag,
 } from '../data/employeeAllotmentsData';
-import { formatINR, getInitials, toUpperClean } from '../utils/formatters';
-
-const CATEGORY_ICONS = {
-  mobile: Smartphone,
-  mobileCharger: BatteryCharging,
-  laptop: Laptop,
-  laptopCharger: PlugZap,
-  mouse: Mouse,
-  mousePad: Square,
-  earphone: Headphones,
-  keyboard: Keyboard,
-  printer: Printer,
-  pentab: PenTool,
-};
+import { formatDisplayDate, getInitials, toUpperClean } from '../utils/formatters';
 
 function matchStandardCategory(rawText) {
   const cleaned = String(rawText || '')
@@ -83,42 +58,57 @@ function matchStandardCategory(rawText) {
   if (
     cleaned === 'headphone' ||
     cleaned === 'earphones' ||
-    cleaned === 'headphones'
+    cleaned === 'headphones' ||
+    cleaned === 'earphone & headphone' ||
+    cleaned === 'earphone & hadephone'
   ) {
     return ALLOTMENT_CATEGORIES.find((c) => c.key === 'earphone');
   }
   return null;
 }
 
+function getUnitSeqNumber(unitId) {
+  const match = /-U(\d+)$/i.exec(String(unitId || '').trim());
+  return match ? parseInt(match[1], 10) : 0;
+}
+
+function mapUnitNameToCategoryKey(assetName) {
+  const text = String(assetName || '').trim().toLowerCase();
+  if (/laptop\s*charger/.test(text)) return 'laptopCharger';
+  if (/mobile\s*charger/.test(text)) return 'mobileCharger';
+  if (/mouse\s*pad/.test(text)) return 'mousePad';
+  if (/earphone|headphone|hadephone/.test(text)) return 'earphone';
+  if (/pentab/.test(text)) return 'pentab';
+  if (/printer/.test(text)) return 'printer';
+  if (/keyboard/.test(text)) return 'keyboard';
+  if (/\blaptop\b|\bcomputer\b/.test(text)) return 'laptop';
+  if (/\bmobile\b|\bphone\b/.test(text)) return 'mobile';
+  if (/\bmouse\b/.test(text)) return 'mouse';
+  return null;
+}
+
 export default function EmployeeAssetsModal({
   employee,
   individualAssets = [],
+  assignedUnits = [],
+  masterAssets = [],
+  allAssetUnits = [],
   onClose,
   onUpdateEmployee,
+  onAssignUnit,
   onReturnAllottedItem,
   onMarkItemDamaged,
+  onGoToPurchases,
 }) {
-  const [editingKey, setEditingKey] = useState(null);
-  const [editDraft, setEditDraft] = useState({
-    category: '',
-    model: '',
-    qty: 1,
-    code: '',
-    inUse: true,
-  });
-
-  const [editingAdditionalIdx, setEditingAdditionalIdx] = useState(null);
-  const [additionalDraft, setAdditionalDraft] = useState('');
-
   const [showAddForm, setShowAddForm] = useState(false);
-  const [addCategoryText, setAddCategoryText] = useState('');
+  const [addAssetId, setAddAssetId] = useState('');
+  const [addUnitId, setAddUnitId] = useState('');
   const [addModel, setAddModel] = useState('');
   const [addQty, setAddQty] = useState('1');
-  const [addCode, setAddCode] = useState('');
-  const [addInUse, setAddInUse] = useState(true);
+  const [addBusy, setAddBusy] = useState(false);
   const [addError, setAddError] = useState('');
 
-  // Action confirmation panel state: { type: 'return' | 'damage' | 'delete', target }
+  // Action confirmation panel state: { type: 'return' | 'damage', target }
   const [pendingAction, setPendingAction] = useState(null);
   const [actionQty, setActionQty] = useState('1');
   const [actionDate, setActionDate] = useState(() => getTodayISO());
@@ -126,14 +116,11 @@ export default function EmployeeAssetsModal({
   const [damageIssue, setDamageIssue] = useState('');
   const [damageStatus, setDamageStatus] = useState('Damaged');
   const [damageCost, setDamageCost] = useState('0');
-  const [damageRemoveFromUse, setDamageRemoveFromUse] = useState(true);
 
   const [feedbackBanner, setFeedbackBanner] = useState(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
 
   useEffect(() => {
-    setEditingKey(null);
-    setEditingAdditionalIdx(null);
     setShowAddForm(false);
     setPendingAction(null);
     setAddError('');
@@ -146,18 +133,209 @@ export default function EmployeeAssetsModal({
     [employee]
   );
 
+  // Available unique units grouped by MA-XX (sorted U01..UN) for the inline + ADD ITEM unit-lock form
+  const availableUnitsByAsset = useMemo(() => {
+    const map = new Map();
+    for (const u of allAssetUnits) {
+      if (toUpperClean(u.status) === 'AVAILABLE' && !u.assignedToEmployeeId) {
+        const code = toUpperClean(u.assetId);
+        if (!map.has(code)) map.set(code, []);
+        map.get(code).push(u);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort(
+        (a, b) => getUnitSeqNumber(a.unitId) - getUnitSeqNumber(b.unitId)
+      );
+    }
+    return map;
+  }, [allAssetUnits]);
+
+  const availableMasterAssets = useMemo(() => {
+    return masterAssets.filter((m) => {
+      const code = toUpperClean(m.assetId || m.id);
+      return (availableUnitsByAsset.get(code) || []).length > 0;
+    });
+  }, [masterAssets, availableUnitsByAsset]);
+
+  const selectedAddAsset = useMemo(() => {
+    if (!addAssetId) return null;
+    return (
+      masterAssets.find(
+        (m) => toUpperClean(m.assetId || m.id) === toUpperClean(addAssetId)
+      ) || null
+    );
+  }, [masterAssets, addAssetId]);
+
+  const availableUnitsForAddAsset = useMemo(() => {
+    if (!addAssetId) return [];
+    return availableUnitsByAsset.get(toUpperClean(addAssetId)) || [];
+  }, [availableUnitsByAsset, addAssetId]);
+
+  const addAvailableCount = availableUnitsForAddAsset.length;
+  const parsedAddQty = parseInt(addQty, 10) || 1;
+  const addExceedsAvailable =
+    Boolean(selectedAddAsset) &&
+    !addUnitId &&
+    addAvailableCount > 0 &&
+    parsedAddQty > addAvailableCount;
+
+  // Single deduplicated unified list combining locked AssetUnits + any uncovered allotments/additional gear
+  const unifiedItems = useMemo(() => {
+    if (!normalized) return [];
+    const rows = [];
+    const coveredByCategory = new Map();
+    const coveredUnitIds = new Set();
+
+    // 1. Authoritative unique tracked AssetUnits held by this employee
+    for (const u of assignedUnits) {
+      if (!u || toUpperClean(u.status) === 'AVAILABLE') continue;
+      const unitId = toUpperClean(u.unitId);
+      const assetName = toUpperClean(u.assetName);
+      const modelDetail = toUpperClean(u.modelDetail);
+      const rawStatus = toUpperClean(u.status || 'ASSIGNED');
+      const status =
+        rawStatus === 'DAMAGED' ||
+        rawStatus === 'REPAIR' ||
+        /damage/i.test(modelDetail)
+          ? rawStatus === 'REPAIR'
+            ? 'REPAIR'
+            : 'DAMAGED'
+          : 'ASSIGNED';
+
+      coveredUnitIds.add(unitId);
+      const catKey = mapUnitNameToCategoryKey(assetName);
+      if (catKey) {
+        coveredByCategory.set(catKey, (coveredByCategory.get(catKey) || 0) + 1);
+      }
+
+      rows.push({
+        rowKey: `unit:${unitId}`,
+        kind: 'unit',
+        badge: unitId,
+        unitId,
+        assetId: toUpperClean(u.assetId),
+        categoryKey: catKey || '',
+        categoryLabel: assetName,
+        title: assetName,
+        subtitle:
+          modelDetail && modelDetail !== assetName ? modelDetail : '',
+        date: u.assignedDate || '',
+        qty: 1,
+        status,
+      });
+    }
+
+    // 2. Uncovered standard categories (only if employee has more items than tracked AssetUnits)
+    for (const cat of ALLOTMENT_CATEGORIES) {
+      const item = normalized.assets[cat.key];
+      if (!item || !item.model) continue;
+      const totalQty = Math.max(1, Number(item.qty) || 1);
+      const covered = coveredByCategory.get(cat.key) || 0;
+      const uncoveredQty = totalQty - covered;
+      if (uncoveredQty <= 0) continue;
+
+      const isItemDamaged = /damage/i.test(item.model);
+      rows.push({
+        rowKey: `standard:${cat.key}`,
+        kind: 'standard',
+        badge: toUpperClean(item.code || cat.shortLabel),
+        unitId: '',
+        assetId: '',
+        categoryKey: cat.key,
+        categoryLabel: toUpperClean(cat.label),
+        title: toUpperClean(cat.label),
+        subtitle: toUpperClean(item.model),
+        date: '',
+        qty: uncoveredQty,
+        status: isItemDamaged ? 'DAMAGED' : 'ASSIGNED',
+      });
+    }
+
+    // 3. Uncovered custom items (skip ones already represented by a locked unitId)
+    for (const item of normalized.assets.custom || []) {
+      if (!item || !item.model) continue;
+      if (
+        coveredUnitIds.has(toUpperClean(item.id)) ||
+        coveredUnitIds.has(toUpperClean(item.code))
+      ) {
+        continue;
+      }
+      const isItemDamaged =
+        /damage/i.test(item.model) || /damage/i.test(item.category);
+      rows.push({
+        rowKey: `custom:${item.id}`,
+        kind: 'custom',
+        badge: toUpperClean(item.code || item.id),
+        unitId: '',
+        assetId: '',
+        customId: item.id,
+        categoryKey: '',
+        categoryLabel: toUpperClean(item.category),
+        title: toUpperClean(item.category),
+        subtitle: toUpperClean(item.model),
+        date: '',
+        qty: Math.max(1, Number(item.qty) || 1),
+        status: isItemDamaged ? 'DAMAGED' : 'ASSIGNED',
+      });
+    }
+
+    // 4. Additional gear entries (e.g. LAPTOP STAND, RING LIGHT, ALMIRA, UPS)
+    (normalized.assets.additional || []).forEach((extra, idx) => {
+      if (!extra) return;
+      const cleanExtra = toUpperClean(extra);
+      rows.push({
+        rowKey: `additional:${idx}`,
+        kind: 'additional',
+        badge: 'EXTRA',
+        unitId: '',
+        assetId: '',
+        additionalIdx: idx,
+        categoryKey: '',
+        categoryLabel: 'ADDITIONAL GEAR',
+        title: 'ADDITIONAL GEAR',
+        subtitle: cleanExtra,
+        date: '',
+        qty: 1,
+        status: /damage/i.test(cleanExtra) ? 'DAMAGED' : 'ASSIGNED',
+      });
+    });
+
+    // 5. Any legacy trackedAssets assigned to this employee
+    for (const asset of individualAssets) {
+      if (!asset) continue;
+      const code = toUpperClean(asset.id);
+      if (coveredUnitIds.has(code)) continue;
+      const st = toUpperClean(asset.status || 'ASSIGNED');
+      rows.push({
+        rowKey: `tracked:${code}`,
+        kind: 'tracked',
+        badge: code,
+        unitId: '',
+        assetId: code,
+        categoryKey: '',
+        categoryLabel: toUpperClean(asset.category || 'ASSET'),
+        title: toUpperClean(asset.name),
+        subtitle: toUpperClean(asset.serialNumber || asset.category || ''),
+        date: asset.createdAt || '',
+        qty: 1,
+        status: st === 'DAMAGED' || st === 'REPAIR' ? st : 'ASSIGNED',
+      });
+    }
+
+    return rows;
+  }, [normalized, assignedUnits, individualAssets]);
+
   if (!normalized) return null;
 
   const { displayName, tag } = splitEmployeeNameAndTag(normalized.name);
-  const totalAllottedCount = getEmployeeAllottedCount(normalized);
-  const isDamaged = hasEmployeeDamageFlag(normalized);
-
-  const assignedCategories = ALLOTMENT_CATEGORIES.filter((cat) =>
-    Boolean(normalized.assets[cat.key])
+  const totalAllottedCount = unifiedItems.reduce(
+    (sum, row) => sum + (Number(row.qty) || 1),
+    0
   );
-  const customItems = normalized.assets.custom || [];
-  const additionalItems = normalized.assets.additional || [];
-  const totalCategoryCards = assignedCategories.length + customItems.length;
+  const isDamaged =
+    hasEmployeeDamageFlag(normalized) ||
+    unifiedItems.some((r) => r.status === 'DAMAGED' || r.status === 'REPAIR');
 
   const commitAssetsUpdate = (nextAssets, explicitStatus) => {
     const candidate = normalizeEmployee({
@@ -184,34 +362,26 @@ export default function EmployeeAssetsModal({
     onUpdateEmployee(candidate);
   };
 
-  const openReturnPrompt = (target) => {
-    setEditingKey(null);
-    setEditingAdditionalIdx(null);
+  const openReturnPrompt = (row) => {
     setShowAddForm(false);
-    setPendingAction({ type: 'return', target });
+    setPendingAction({ type: 'return', target: row });
     setActionQty('1');
     setActionDate(getTodayISO());
     setActionNotes('');
   };
 
-  const openDamagePrompt = (target) => {
-    setEditingKey(null);
-    setEditingAdditionalIdx(null);
+  const openDamagePrompt = (row) => {
     setShowAddForm(false);
-    setPendingAction({ type: 'damage', target });
+    setPendingAction({ type: 'damage', target: row });
     setActionDate(getTodayISO());
-    setDamageIssue(toUpperClean(`${target.categoryLabel} DAMAGED — ${target.model}`));
+    setDamageIssue(
+      toUpperClean(
+        `${row.title} DAMAGED${row.subtitle ? ` — ${row.subtitle}` : ''}`
+      )
+    );
     setDamageStatus('Damaged');
     setDamageCost('0');
-    setDamageRemoveFromUse(true);
     setActionNotes('');
-  };
-
-  const openDeletePrompt = (target) => {
-    setEditingKey(null);
-    setEditingAdditionalIdx(null);
-    setShowAddForm(false);
-    setPendingAction({ type: 'delete', target });
   };
 
   const handleConfirmPendingAction = (e) => {
@@ -219,56 +389,32 @@ export default function EmployeeAssetsModal({
     if (!pendingAction) return;
     const { type, target } = pendingAction;
 
-    if (type === 'delete') {
-      if (target.kind === 'standard') {
-        commitAssetsUpdate({
-          ...normalized.assets,
-          [target.categoryKey]: null,
-        });
-      } else if (target.kind === 'custom') {
-        commitAssetsUpdate({
-          ...normalized.assets,
-          custom: customItems.filter((item) => item.id !== target.customId),
-        });
-      } else if (target.kind === 'additional') {
-        commitAssetsUpdate({
-          ...normalized.assets,
-          additional: additionalItems.filter(
-            (_, idx) => idx !== target.additionalIdx
-          ),
-        });
-      }
-      setFeedbackBanner({
-        tone: 'slate',
-        text: `Removed "${target.model}" from ${displayName}.`,
-      });
-      setPendingAction(null);
-      return;
-    }
-
     if (type === 'return') {
       const qtyToReturn = Math.min(
-        target.maxQty,
+        target.qty || 1,
         Math.max(1, parseInt(actionQty, 10) || 1)
       );
-      const result = onReturnAllottedItem?.({
+      onReturnAllottedItem?.({
         employeeId: normalized.id,
         employeeName: normalized.name,
         kind: target.kind,
+        assetId: target.assetId || '',
+        unitIds: target.unitId ? [target.unitId] : [],
         categoryKey: target.categoryKey || '',
         categoryLabel: target.categoryLabel,
         customId: target.customId || '',
         additionalIdx: target.additionalIdx,
-        model: target.model,
+        model: target.subtitle || target.title,
         qty: qtyToReturn,
+        returnStatus: 'AVAILABLE',
         date: actionDate || getTodayISO(),
         notes: toUpperClean(actionNotes),
       });
       setFeedbackBanner({
         tone: 'emerald',
-        text: result?.matchedName
-          ? `Returned ${qtyToReturn}× ${target.model} to Master Inventory Stock (${result.matchedName}) & logged in Handover History.`
-          : `Returned ${qtyToReturn}× ${target.model} to stock & logged in Handover History.`,
+        text: target.unitId
+          ? `RELEASED ${target.unitId} (${target.title}) BACK TO AVAILABLE STOCK.`
+          : `RETURNED ${qtyToReturn}× ${target.subtitle || target.title} TO STOCK.`,
       });
       setPendingAction(null);
       return;
@@ -279,166 +425,123 @@ export default function EmployeeAssetsModal({
         employeeId: normalized.id,
         employeeName: normalized.name,
         kind: target.kind,
+        unitId: target.unitId || '',
         categoryKey: target.categoryKey || '',
         categoryLabel: target.categoryLabel,
         customId: target.customId || '',
         additionalIdx: target.additionalIdx,
-        model: target.model,
+        model: target.subtitle || target.title,
         date: actionDate || getTodayISO(),
         issue:
           toUpperClean(damageIssue) ||
-          toUpperClean(`${target.categoryLabel} DAMAGED (${target.model})`),
+          toUpperClean(`${target.title} DAMAGED`),
         status: damageStatus,
         cost: Math.max(0, Number(damageCost) || 0),
-        removeFromActiveUse: damageRemoveFromUse,
+        removeFromActiveUse: true,
         notes: toUpperClean(actionNotes),
       });
       setFeedbackBanner({
         tone: 'rose',
-        text: `Flagged "${target.model}" as ${damageStatus} and logged in Repair & Maintenance.`,
+        text: `FLAGGED ${target.unitId || target.title} AS ${toUpperClean(
+          damageStatus
+        )} & LOGGED IN REPAIR & MAINTENANCE.`,
       });
       setPendingAction(null);
     }
   };
 
-  const startEditCategory = (catKey) => {
-    const item = normalized.assets[catKey];
-    if (!item) return;
-    setPendingAction(null);
-    setEditingKey(catKey);
-    setEditDraft({
-      category: '',
-      model: item.model || '',
-      qty: item.qty || 1,
-      code: item.code || '',
-      inUse: item.inUse !== false,
-    });
-  };
-
-  const saveEditCategory = (cat) => {
-    if (!editDraft.model.trim()) return;
-    const nextAssets = {
-      ...normalized.assets,
-      [cat.key]: {
-        model: toUpperClean(editDraft.model),
-        qty: Math.max(1, parseInt(editDraft.qty, 10) || 1),
-        inUse: Boolean(editDraft.inUse),
-        ...(cat.hasCode ? { code: toUpperClean(editDraft.code) } : {}),
-      },
-    };
-    commitAssetsUpdate(nextAssets);
-    setEditingKey(null);
-  };
-
-  const startEditCustom = (item) => {
-    setPendingAction(null);
-    setEditingKey(`custom:${item.id}`);
-    setEditDraft({
-      category: item.category || '',
-      model: item.model || '',
-      qty: item.qty || 1,
-      code: item.code || '',
-      inUse: item.inUse !== false,
-    });
-  };
-
-  const saveEditCustom = (customId) => {
-    if (!editDraft.category.trim() || !editDraft.model.trim()) return;
-    const nextCustom = customItems.map((item) =>
-      item.id === customId
-        ? {
-            ...item,
-            category: toUpperClean(editDraft.category),
-            model: toUpperClean(editDraft.model),
-            qty: Math.max(1, parseInt(editDraft.qty, 10) || 1),
-            inUse: Boolean(editDraft.inUse),
-            code: toUpperClean(editDraft.code),
-          }
-        : item
-    );
-    commitAssetsUpdate({
-      ...normalized.assets,
-      custom: nextCustom,
-    });
-    setEditingKey(null);
-  };
-
-  const saveEditAdditional = (idx) => {
-    const trimmed = toUpperClean(additionalDraft);
-    if (!trimmed) return;
-    const nextAdditional = additionalItems.map((val, i) =>
-      i === idx ? trimmed : val
-    );
-    commitAssetsUpdate({
-      ...normalized.assets,
-      additional: nextAdditional,
-    });
-    setEditingAdditionalIdx(null);
-  };
-
   const openAddForm = () => {
     setPendingAction(null);
-    setAddCategoryText('');
+    setAddAssetId('');
+    setAddUnitId('');
     setAddModel('');
     setAddQty('1');
-    setAddCode('');
-    setAddInUse(true);
     setAddError('');
-    setShowAddForm(true);
+    setShowAddForm((prev) => !prev);
   };
 
-  const handleAddSubmit = (e) => {
+  const handleAddSubmit = async (e) => {
     e.preventDefault();
-    const trimmedCategory = toUpperClean(addCategoryText);
-    const trimmedModel = toUpperClean(addModel);
-
-    if (!trimmedCategory) {
-      setAddError('Please enter a category (e.g. Mouse, Webcam, Laptop).');
-      return;
-    }
-    if (!trimmedModel) {
-      setAddError('Please enter a model name or item description.');
-      return;
-    }
-
-    const matchedStandard = matchStandardCategory(trimmedCategory);
-
-    if (matchedStandard) {
-      commitAssetsUpdate({
-        ...normalized.assets,
-        [matchedStandard.key]: {
-          model: trimmedModel,
-          qty: Math.max(1, parseInt(addQty, 10) || 1),
-          inUse: Boolean(addInUse),
-          ...(matchedStandard.hasCode ? { code: toUpperClean(addCode) } : {}),
-        },
-      });
-    } else {
-      const newCustomItem = {
-        id: `CUS-${Date.now()}`,
-        category: trimmedCategory,
-        model: trimmedModel,
-        qty: Math.max(1, parseInt(addQty, 10) || 1),
-        inUse: Boolean(addInUse),
-        code: toUpperClean(addCode),
-      };
-      commitAssetsUpdate({
-        ...normalized.assets,
-        custom: [...customItems, newCustomItem],
-      });
-    }
-
-    setShowAddForm(false);
-    setAddCategoryText('');
-    setAddModel('');
-    setAddCode('');
     setAddError('');
+
+    if (!selectedAddAsset) {
+      setAddError('Please select an available MA-XX asset from inventory.');
+      return;
+    }
+
+    const assetCode = toUpperClean(
+      selectedAddAsset.assetId || selectedAddAsset.id
+    );
+    const assetName = toUpperClean(selectedAddAsset.name);
+    const qtyToLock = addUnitId ? 1 : parseInt(addQty, 10);
+
+    if (addAvailableCount === 0) {
+      setAddError(
+        `NO AVAILABLE UNITS FOR ${assetCode} (${assetName}). Log a purchase first.`
+      );
+      return;
+    }
+    if (Number.isNaN(qtyToLock) || qtyToLock < 1) {
+      setAddError('Quantity must be at least 1.');
+      return;
+    }
+    if (qtyToLock > addAvailableCount) {
+      setAddError(
+        `Only ${addAvailableCount} AVAILABLE unit(s) for ${assetCode}.`
+      );
+      return;
+    }
+
+    const modelDetail = toUpperClean(addModel) || assetName;
+
+    if (!onAssignUnit) {
+      setAddError('Unit assignment handler is unavailable.');
+      return;
+    }
+
+    setAddBusy(true);
+    try {
+      const res = await onAssignUnit({
+        employeeId: normalized.id,
+        employeeName: normalized.name,
+        assetId: assetCode,
+        masterAssetId: assetCode,
+        assetName,
+        modelDetail,
+        unitIds: addUnitId ? [toUpperClean(addUnitId)] : [],
+        qty: qtyToLock,
+        date: getTodayISO(),
+        notes: 'ASSIGNED FROM EMPLOYEE MODAL',
+      });
+
+      const lockedIds = (res?.lockedUnits || []).map((u) => u.unitId).join(', ');
+      setFeedbackBanner({
+        tone: 'emerald',
+        text: `LOCKED & ASSIGNED ${qtyToLock}× ${assetName}${
+          lockedIds ? ` (${lockedIds})` : ''
+        } TO ${toUpperClean(displayName)}.`,
+      });
+      setShowAddForm(false);
+      setAddAssetId('');
+      setAddUnitId('');
+      setAddModel('');
+      setAddQty('1');
+      setAddError('');
+    } catch (err) {
+      setAddError(
+        err?.message || 'Unable to lock unit. Please check available stock.'
+      );
+    } finally {
+      setAddBusy(false);
+    }
   };
 
   const handleCopyAssetList = async () => {
     const lines = [];
     lines.push(
-      `EMPLOYEE: ${toUpperClean(displayName)}${tag ? ` (${toUpperClean(tag)})` : ''} (${normalized.id})`
+      `EMPLOYEE: ${toUpperClean(displayName)}${
+        tag ? ` (${toUpperClean(tag)})` : ''
+      } (${normalized.id})`
     );
     if (normalized.department) {
       lines.push(`DEPARTMENT: ${toUpperClean(normalized.department)}`);
@@ -447,45 +550,21 @@ export default function EmployeeAssetsModal({
       lines.push(`PHONE: ${normalized.phone}`);
     }
     lines.push(`STATUS: ${toUpperClean(normalized.status)}`);
-    lines.push(`TOTAL ALLOTTED ITEMS: ${totalAllottedCount}`);
+    lines.push(`ALLOTTED ITEMS: ${totalAllottedCount}`);
     lines.push('');
 
-    const itemLines = [];
-    for (const cat of assignedCategories) {
-      const item = normalized.assets[cat.key];
-      if (!item) continue;
-      const qty = Math.max(1, Number(item.qty) || 1);
-      const useText = item.inUse === false ? 'NOT IN USE' : 'IN USE';
-      const codeText = item.code ? ` · CODE: ${toUpperClean(item.code)}` : '';
-      itemLines.push(
-        `- ${toUpperClean(cat.label)}: ${toUpperClean(item.model)} (QTY: ${qty}${codeText} · ${useText})`
-      );
-    }
-
-    for (const item of customItems) {
-      const qty = Math.max(1, Number(item.qty) || 1);
-      const useText = item.inUse === false ? 'NOT IN USE' : 'IN USE';
-      const codeText = item.code ? ` · CODE: ${toUpperClean(item.code)}` : '';
-      itemLines.push(
-        `- ${toUpperClean(item.category)}: ${toUpperClean(item.model)} (QTY: ${qty}${codeText} · ${useText})`
-      );
-    }
-
-    for (const extra of additionalItems) {
-      itemLines.push(`- ADDITIONAL GEAR: ${toUpperClean(extra)}`);
-    }
-
-    for (const asset of individualAssets) {
-      itemLines.push(
-        `- ${toUpperClean(asset.category || 'TRACKED ASSET')}: ${toUpperClean(asset.name)} (${toUpperClean(asset.id)}${asset.serialNumber ? ` · SN: ${toUpperClean(asset.serialNumber)}` : ''})`
-      );
-    }
-
-    if (itemLines.length === 0) {
+    if (unifiedItems.length === 0) {
       lines.push('NO ALLOTTED ITEMS.');
     } else {
       lines.push('ALLOTTED ITEMS:');
-      lines.push(...itemLines);
+      for (const row of unifiedItems) {
+        const sub = row.subtitle ? ` · ${row.subtitle}` : '';
+        const qtyPart = row.qty > 1 ? ` (QTY: ${row.qty})` : '';
+        const datePart = row.date ? ` · ${row.date}` : '';
+        lines.push(
+          `- [${row.badge}] ${row.title}${sub}${qtyPart}${datePart} · ${row.status}`
+        );
+      }
     }
 
     const summaryText = lines.join('\n');
@@ -512,8 +591,6 @@ export default function EmployeeAssetsModal({
     }
   };
 
-  const matchedPreviewCat = matchStandardCategory(addCategoryText);
-
   const inputClass =
     'w-full px-3 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#FF6B00]/25 focus:border-[#FF6B00]';
 
@@ -521,32 +598,34 @@ export default function EmployeeAssetsModal({
     <Modal
       isOpen={Boolean(employee)}
       onClose={onClose}
-      title={`${displayName}'s Allotted Assets`}
-      subtitle={`${normalized.id}${tag ? ` · ${tag}` : ''}${
-        normalized.department ? ` · ${normalized.department}` : ''
+      title={`${toUpperClean(displayName)} — ALLOTTED ASSETS`}
+      subtitle={`${normalized.id}${tag ? ` · ${toUpperClean(tag)}` : ''}${
+        normalized.department ? ` · ${toUpperClean(normalized.department)}` : ''
       }`}
-      maxWidth="max-w-3xl"
+      maxWidth="max-w-3xl w-[92vw]"
+      headerClassName="px-5 py-3.5"
+      bodyClassName="p-5 max-h-[82vh] overflow-y-auto"
     >
-      <div className="space-y-4">
-        {/* Employee Summary Banner */}
-        <div className="p-4 rounded-xl bg-[#FAFAFA] border border-[#E5E7EB] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-11 h-11 rounded-full bg-[#FFF7ED] text-[#EA580C] border border-[#FED7AA] flex items-center justify-center text-sm font-extrabold shrink-0">
+      <div className="space-y-3.5">
+        {/* Employee Summary Bar */}
+        <div className="p-3.5 rounded-xl bg-[#FAFAFA] border border-[#E5E7EB] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-[#FFF7ED] text-[#EA580C] border border-[#FED7AA] flex items-center justify-center text-sm font-extrabold shrink-0">
               {getInitials(displayName)}
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <p className="text-base font-bold text-slate-900 truncate">
-                  {displayName}
+                  {toUpperClean(displayName)}
                 </p>
                 {tag && (
-                  <span className="px-2 py-0.5 rounded-md bg-slate-200/80 text-slate-700 text-[11px] font-bold uppercase tracking-wide">
-                    {tag}
+                  <span className="px-2 py-0.5 rounded-md bg-slate-200/80 text-slate-700 text-[10px] font-bold uppercase tracking-wide">
+                    {toUpperClean(tag)}
                   </span>
                 )}
                 <StatusBadge status={normalized.status} className="uppercase" />
               </div>
-              <div className="mt-1 flex items-center gap-3 text-xs text-slate-500 flex-wrap">
+              <div className="mt-1 flex items-center gap-2.5 text-xs text-slate-500 flex-wrap">
                 <span className="font-mono font-semibold text-slate-700">
                   {normalized.id}
                 </span>
@@ -559,10 +638,10 @@ export default function EmployeeAssetsModal({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 flex-wrap">
-            <div className="px-3.5 py-2 rounded-xl bg-[#FFF7ED] border border-[#FED7AA] text-center">
+          <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+            <div className="px-3 py-1.5 rounded-xl bg-[#FFF7ED] border border-[#FED7AA] text-center min-w-[96px]">
               <p className="text-[10px] font-bold uppercase tracking-wider text-[#9A3412]">
-                Allotted Items
+                ALLOTTED ITEMS
               </p>
               <p className="text-lg font-extrabold text-[#EA580C] tabular-nums leading-tight">
                 {totalAllottedCount}
@@ -571,7 +650,7 @@ export default function EmployeeAssetsModal({
             <button
               type="button"
               onClick={handleCopyAssetList}
-              className={`inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-bold tracking-wide transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold tracking-wide transition-colors cursor-pointer ${
                 copiedSummary
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
                   : 'bg-white hover:bg-slate-50 border-slate-300 text-slate-700'
@@ -593,10 +672,10 @@ export default function EmployeeAssetsModal({
             <button
               type="button"
               onClick={openAddForm}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#FF6B00] hover:bg-[#EA580C] text-white text-xs font-semibold shadow-sm shadow-orange-500/20 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#FF6B00] hover:bg-[#EA580C] text-white text-xs font-bold tracking-wide uppercase shadow-sm shadow-orange-500/20 transition-colors cursor-pointer"
             >
-              <Plus className="w-4 h-4 stroke-[2.5]" />
-              <span>Add Item</span>
+              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+              <span>ADD ITEM</span>
             </button>
           </div>
         </div>
@@ -628,17 +707,249 @@ export default function EmployeeAssetsModal({
 
         {/* Damage Warning Banner */}
         {isDamaged && (
-          <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2.5">
+          <div className="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
             <div className="text-xs text-rose-800">
-              <span className="font-bold">Damage / Flagged Notice:</span> One or
-              more items assigned to {displayName} are flagged as damaged. Edit
-              or return the item once serviced or replaced.
+              <span className="font-bold uppercase">DAMAGE / FLAGGED NOTICE:</span>{' '}
+              One or more items assigned to {toUpperClean(displayName)} are flagged as damaged or in repair.
             </div>
           </div>
         )}
 
-        {/* Action Confirmation Panel (Return to Stock / Mark Damaged / Delete) */}
+        {/* Collapsible Inline + ADD ITEM Form (Unified MA-XX Unit Lock) */}
+        {showAddForm && (
+          <form
+            onSubmit={handleAddSubmit}
+            className="p-4 rounded-xl bg-[#FFF7ED]/70 border border-[#FED7AA] space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-bold uppercase tracking-wider text-[#C2410C] flex items-center gap-1.5">
+                <PackagePlus className="w-4 h-4" />
+                ADD ALLOTTED ITEM (MA-XX UNIT LOCK)
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowAddForm(false)}
+                className="p-1 rounded-md text-slate-500 hover:text-slate-800 hover:bg-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {addError && (
+              <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+                {addError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-[11px] font-bold uppercase text-slate-700">
+                    ASSET (MA-XX) <span className="text-[#FF6B00]">*</span>
+                  </label>
+                  {selectedAddAsset && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-extrabold tabular-nums ${
+                        addAvailableCount > 0
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-rose-50 text-rose-700 border border-rose-200'
+                      }`}
+                    >
+                      {addAvailableCount} AVAILABLE
+                    </span>
+                  )}
+                </div>
+                <select
+                  value={addAssetId}
+                  onChange={(e) => {
+                    setAddAssetId(e.target.value);
+                    setAddUnitId('');
+                    setAddQty('1');
+                    if (addError) setAddError('');
+                  }}
+                  className={inputClass}
+                >
+                  <option value="">
+                    {availableMasterAssets.length === 0
+                      ? 'No available assets — go to Purchases'
+                      : 'Select available MA-XX asset...'}
+                  </option>
+                  {availableMasterAssets.map((m) => {
+                    const code = toUpperClean(m.assetId || m.id);
+                    const avail = (availableUnitsByAsset.get(code) || []).length;
+                    return (
+                      <option key={code} value={code}>
+                        {code} · {toUpperClean(m.name)} — {avail} AVAILABLE
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                  MODEL / DESCRIPTION (OPTIONAL)
+                </label>
+                <input
+                  type="text"
+                  value={addModel}
+                  onChange={(e) => {
+                    setAddModel(e.target.value);
+                    if (addError) setAddError('');
+                  }}
+                  placeholder={
+                    selectedAddAsset
+                      ? `e.g. ASUS, HP (DEFAULT: ${toUpperClean(selectedAddAsset.name)})`
+                      : 'e.g. ASUS, ZEBRONICS, HP PROBOOK'
+                  }
+                  className={`${inputClass} uppercase`}
+                />
+              </div>
+            </div>
+
+            {(availableMasterAssets.length === 0 ||
+              (selectedAddAsset && addAvailableCount === 0) ||
+              addExceedsAvailable) && (
+              <div className="px-3 py-2.5 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-between gap-2 text-xs text-rose-800">
+                <span className="font-semibold">
+                  {availableMasterAssets.length === 0
+                    ? 'No AVAILABLE units left in inventory.'
+                    : addExceedsAvailable
+                    ? `Only ${addAvailableCount} AVAILABLE unit(s) for ${toUpperClean(selectedAddAsset.assetId || selectedAddAsset.id)}.`
+                    : `0 AVAILABLE units for ${toUpperClean(selectedAddAsset.assetId || selectedAddAsset.id)}.`}
+                </span>
+                {onGoToPurchases && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onGoToPurchases(selectedAddAsset || null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#FF6B00] hover:bg-[#EA580C] text-white text-[11px] font-bold uppercase shrink-0 cursor-pointer"
+                  >
+                    <ShoppingCart className="w-3.5 h-3.5" />
+                    <span>GO TO PURCHASES</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-[11px] font-bold uppercase text-slate-700">
+                    UNIQUE UNIT ID
+                  </label>
+                  {selectedAddAsset && addAvailableCount > 0 && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                        addUnitId
+                          ? 'bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA]'
+                          : 'bg-white text-slate-600 border border-slate-200'
+                      }`}
+                    >
+                      {addUnitId ? 'MANUAL SELECT' : 'AUTO-PICK'}
+                    </span>
+                  )}
+                </div>
+                <select
+                  value={addUnitId}
+                  disabled={!selectedAddAsset || addAvailableCount === 0}
+                  onChange={(e) => {
+                    setAddUnitId(e.target.value);
+                    if (e.target.value) setAddQty('1');
+                    if (addError) setAddError('');
+                  }}
+                  className={`${inputClass} font-mono text-xs`}
+                >
+                  <option value="">
+                    {addAvailableCount === 0
+                      ? 'NO AVAILABLE UNITS'
+                      : `AUTO-PICK NEXT AVAILABLE (${availableUnitsForAddAsset[0]?.unitId || '—'})`}
+                  </option>
+                  {availableUnitsForAddAsset.map((u) => (
+                    <option key={u.unitId} value={u.unitId}>
+                      MANUAL · {u.unitId} ({toUpperClean(u.location || 'STOCK')})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-[11px] font-bold uppercase text-slate-700">
+                    QUANTITY
+                  </label>
+                  {selectedAddAsset && addAvailableCount > 0 && !addUnitId && (
+                    <span className="text-[10px] font-semibold text-slate-500 tabular-nums">
+                      MAX: {addAvailableCount}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="number"
+                  min="1"
+                  max={Math.max(1, addAvailableCount)}
+                  step="1"
+                  disabled={
+                    !selectedAddAsset ||
+                    addAvailableCount === 0 ||
+                    Boolean(addUnitId)
+                  }
+                  value={addUnitId ? '1' : addQty}
+                  onChange={(e) => {
+                    setAddQty(e.target.value);
+                    if (addError) setAddError('');
+                  }}
+                  className={`${inputClass} tabular-nums`}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+              {onGoToPurchases ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onGoToPurchases(selectedAddAsset || null);
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#EA580C] hover:text-[#C2410C] hover:underline uppercase cursor-pointer"
+                >
+                  <ShoppingCart className="w-3.5 h-3.5" />
+                  <span>NEED MORE STOCK? GO TO PURCHASES</span>
+                </button>
+              ) : (
+                <span />
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddForm(false)}
+                  className="px-3 py-1.5 text-xs font-bold uppercase text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    addBusy ||
+                    !selectedAddAsset ||
+                    addAvailableCount === 0 ||
+                    addExceedsAvailable
+                  }
+                  className="px-3.5 py-1.5 text-xs font-bold uppercase text-white bg-[#FF6B00] hover:bg-[#EA580C] disabled:bg-slate-300 disabled:cursor-not-allowed rounded-lg shadow-sm cursor-pointer"
+                >
+                  {addBusy ? 'LOCKING...' : 'SAVE ITEM'}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* Action Confirmation Panel (RETURN / DAMAGED) */}
         {pendingAction && (
           <form
             onSubmit={handleConfirmPendingAction}
@@ -652,10 +963,8 @@ export default function EmployeeAssetsModal({
               <div className="flex items-center gap-2">
                 {pendingAction.type === 'return' ? (
                   <RotateCcw className="w-4 h-4 text-emerald-700 shrink-0" />
-                ) : pendingAction.type === 'damage' ? (
-                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                 ) : (
-                  <Trash2 className="w-4 h-4 text-rose-600 shrink-0" />
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                 )}
                 <div>
                   <p
@@ -666,16 +975,14 @@ export default function EmployeeAssetsModal({
                     }`}
                   >
                     {pendingAction.type === 'return'
-                      ? 'Confirm Return to Stock'
-                      : pendingAction.type === 'damage'
-                      ? 'Confirm Mark as Damaged'
-                      : 'Confirm Remove Item'}
+                      ? 'CONFIRM RETURN TO STOCK'
+                      : 'CONFIRM MARK AS DAMAGED'}
                   </p>
-                  <p className="text-xs text-slate-700 mt-0.5">
-                    <span className="font-bold">
-                      {pendingAction.target.categoryLabel}:
-                    </span>{' '}
-                    {pendingAction.target.model}
+                  <p className="text-xs text-slate-700 mt-0.5 font-semibold">
+                    [{pendingAction.target.badge}] {pendingAction.target.title}
+                    {pendingAction.target.subtitle
+                      ? ` · ${pendingAction.target.subtitle}`
+                      : ''}
                   </p>
                 </div>
               </div>
@@ -689,99 +996,87 @@ export default function EmployeeAssetsModal({
             </div>
 
             {pendingAction.type === 'return' && (
-              <>
-                <p className="text-xs text-emerald-800/90">
-                  This will remove/decrement this item from {displayName},
-                  increment <strong>Stock</strong> in Master Inventory, and log
-                  a <strong>Return asset</strong> entry in Handover History.
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {pendingAction.target.maxQty > 1 && (
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Qty to Return (max {pendingAction.target.maxQty})
-                      </label>
-                      <input
-                        type="number"
-                        min="1"
-                        max={pendingAction.target.maxQty}
-                        step="1"
-                        value={actionQty}
-                        onChange={(e) => setActionQty(e.target.value)}
-                        className={`${inputClass} tabular-nums`}
-                      />
-                    </div>
-                  )}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {(pendingAction.target.qty || 1) > 1 && (
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Return Date
+                    <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                      QTY TO RETURN (MAX {pendingAction.target.qty})
                     </label>
                     <input
-                      type="date"
-                      value={actionDate}
-                      onChange={(e) => setActionDate(e.target.value)}
+                      type="number"
+                      min="1"
+                      max={pendingAction.target.qty}
+                      step="1"
+                      value={actionQty}
+                      onChange={(e) => setActionQty(e.target.value)}
                       className={`${inputClass} tabular-nums`}
                     />
                   </div>
-                  <div
-                    className={
-                      pendingAction.target.maxQty > 1 ? '' : 'sm:col-span-2'
-                    }
-                  >
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Condition / Note (optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={actionNotes}
-                      onChange={(e) => setActionNotes(e.target.value)}
-                      placeholder="e.g. Working fine, returned to store"
-                      className={inputClass}
-                      autoFocus
-                    />
-                  </div>
+                )}
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                    RETURN DATE
+                  </label>
+                  <input
+                    type="date"
+                    value={actionDate}
+                    onChange={(e) => setActionDate(e.target.value)}
+                    className={`${inputClass} tabular-nums`}
+                  />
                 </div>
-              </>
+                <div
+                  className={
+                    (pendingAction.target.qty || 1) > 1 ? '' : 'sm:col-span-2'
+                  }
+                >
+                  <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                    CONDITION / NOTE
+                  </label>
+                  <input
+                    type="text"
+                    value={actionNotes}
+                    onChange={(e) => setActionNotes(e.target.value)}
+                    placeholder="e.g. WORKING FINE, RETURNED TO STORE"
+                    className={`${inputClass} uppercase`}
+                    autoFocus
+                  />
+                </div>
+              </div>
             )}
 
             {pendingAction.type === 'damage' && (
               <>
-                <p className="text-xs text-rose-800/90">
-                  This will flag the item as damaged on {displayName}, set
-                  employee status to <strong>Flagged/Damage</strong>, and log a
-                  record in <strong>Repair &amp; Maintenance</strong>.
-                </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Issue Description
+                    <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                      ISSUE DESCRIPTION
                     </label>
                     <input
                       type="text"
                       value={damageIssue}
                       onChange={(e) => setDamageIssue(e.target.value)}
-                      placeholder="e.g. Screen cracked, wire broken"
-                      className={inputClass}
+                      placeholder="e.g. SCREEN CRACKED, WIRE BROKEN"
+                      className={`${inputClass} uppercase`}
                       autoFocus
                     />
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Log Status
+                      <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                        STATUS
                       </label>
                       <select
                         value={damageStatus}
                         onChange={(e) => setDamageStatus(e.target.value)}
                         className={inputClass}
                       >
-                        <option value="Damaged">Damaged</option>
-                        <option value="Repair">Repair</option>
+                        <option value="Damaged">DAMAGED</option>
+                        <option value="Repair">REPAIR</option>
                       </select>
                     </div>
                     <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Est. Cost (₹)
+                      <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                        EST. COST (₹)
                       </label>
                       <input
                         type="number"
@@ -794,11 +1089,10 @@ export default function EmployeeAssetsModal({
                     </div>
                   </div>
                 </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Date
+                    <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                      DATE
                     </label>
                     <input
                       type="date"
@@ -808,772 +1102,129 @@ export default function EmployeeAssetsModal({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Notes (optional)
+                    <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                      NOTES
                     </label>
                     <input
                       type="text"
                       value={actionNotes}
                       onChange={(e) => setActionNotes(e.target.value)}
-                      placeholder="Service center / warranty note"
-                      className={inputClass}
+                      placeholder="SERVICE CENTER / WARRANTY NOTE"
+                      className={`${inputClass} uppercase`}
                     />
                   </div>
                 </div>
-
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={damageRemoveFromUse}
-                    onChange={(e) => setDamageRemoveFromUse(e.target.checked)}
-                    className="rounded border-slate-300 text-[#FF6B00] focus:ring-[#FF6B00]"
-                  />
-                  <span>Remove from active use (mark as &ldquo;Not in Use&rdquo;)</span>
-                </label>
               </>
-            )}
-
-            {pendingAction.type === 'delete' && (
-              <p className="text-xs text-rose-800/90">
-                Permanently remove this allotted item from {displayName} without
-                adding it to Master Inventory Stock? (Use{' '}
-                <strong>Return to Stock</strong> instead if the item was
-                returned.)
-              </p>
             )}
 
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setPendingAction(null)}
-                className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                className="px-3 py-1.5 text-xs font-bold uppercase text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
               >
-                Cancel
+                CANCEL
               </button>
               <button
                 type="submit"
-                className={`px-3.5 py-1.5 text-xs font-semibold text-white rounded-lg shadow-sm cursor-pointer ${
+                className={`px-3.5 py-1.5 text-xs font-bold uppercase text-white rounded-lg shadow-sm cursor-pointer ${
                   pendingAction.type === 'return'
                     ? 'bg-[#FF6B00] hover:bg-[#EA580C]'
                     : 'bg-rose-600 hover:bg-rose-700'
                 }`}
               >
                 {pendingAction.type === 'return'
-                  ? 'Confirm Return to Stock'
-                  : pendingAction.type === 'damage'
-                  ? 'Confirm Mark Damaged'
-                  : 'Remove Item'}
+                  ? 'CONFIRM RETURN'
+                  : 'CONFIRM DAMAGED'}
               </button>
             </div>
           </form>
         )}
 
-        {/* Inline Add Asset Form */}
-        {showAddForm && (
-          <form
-            onSubmit={handleAddSubmit}
-            className="p-4 rounded-xl bg-[#FFF7ED]/70 border border-[#FED7AA] space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-bold uppercase tracking-wider text-[#C2410C] flex items-center gap-1.5">
-                <PackagePlus className="w-4 h-4" />
-                Add or Update Allotted Asset
-              </p>
-              <button
-                type="button"
-                onClick={() => setShowAddForm(false)}
-                className="p-1 rounded-md text-slate-500 hover:text-slate-800 hover:bg-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+        {/* Single Unified ALLOTTED ITEMS List (Zero Duplicates) */}
+        <div className="rounded-xl border border-[#FED7AA] bg-[#FFF7ED]/30 overflow-hidden">
+          <div className="px-4 py-2.5 bg-[#FFF7ED] border-b border-[#FED7AA]/80 flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#9A3412] uppercase tracking-wider">
+              <Layers className="w-3.5 h-3.5 text-[#FF6B00]" />
+              <span>ALLOTTED ITEMS</span>
             </div>
-
-            {addError && (
-              <p className="text-xs font-semibold text-rose-600">{addError}</p>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Category <span className="text-[#FF6B00]">*</span>
-                </label>
-                <input
-                  type="text"
-                  value={addCategoryText}
-                  onChange={(e) => setAddCategoryText(e.target.value)}
-                  placeholder="e.g. Mouse, Laptop, Webcam, Ring Light"
-                  className={inputClass}
-                  autoFocus
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Model Name <span className="text-[#FF6B00]">*</span>
-                </label>
-                <input
-                  type="text"
-                  value={addModel}
-                  onChange={(e) => setAddModel(e.target.value)}
-                  placeholder="e.g. ASUS Vivobook 15, POCO M7 Pro"
-                  className={inputClass}
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Quantity
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={addQty}
-                  onChange={(e) => setAddQty(e.target.value)}
-                  className={`${inputClass} tabular-nums`}
-                />
-              </div>
-
-              {matchedPreviewCat?.hasCode && (
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                    Asset Code
-                  </label>
-                  <input
-                    type="text"
-                    value={addCode}
-                    onChange={(e) => setAddCode(e.target.value)}
-                    placeholder="e.g. PT-001"
-                    className={`${inputClass} font-mono`}
-                  />
-                </div>
-              )}
-
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Use Status
-                </label>
-                <select
-                  value={addInUse ? 'yes' : 'no'}
-                  onChange={(e) => setAddInUse(e.target.value === 'yes')}
-                  className={inputClass}
-                >
-                  <option value="yes">In Use</option>
-                  <option value="no">Not in Use</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setShowAddForm(false)}
-                className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#FF6B00] hover:bg-[#EA580C] rounded-lg shadow-sm cursor-pointer"
-              >
-                Save Item
-              </button>
-            </div>
-          </form>
-        )}
-
-        {/* Standard + Custom Category Cards */}
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Allotted Devices &amp; Accessories ({totalCategoryCards}{' '}
-              {totalCategoryCards === 1 ? 'category' : 'categories'})
-            </h3>
+            <span className="px-2.5 py-0.5 rounded-full bg-white text-[#EA580C] border border-[#FED7AA] text-[11px] font-extrabold tabular-nums">
+              {totalAllottedCount}{' '}
+              {totalAllottedCount === 1 ? 'ITEM' : 'ITEMS'}
+            </span>
           </div>
 
-          {totalCategoryCards === 0 && additionalItems.length === 0 ? (
-            <div className="py-10 text-center rounded-xl border border-dashed border-slate-200 bg-slate-50/50">
-              <p className="text-sm font-semibold text-slate-700">
-                No allotted assets recorded yet
+          {unifiedItems.length === 0 ? (
+            <div className="py-10 px-4 text-center bg-white">
+              <Package className="w-7 h-7 mx-auto text-slate-300 mb-2" />
+              <p className="text-xs font-bold uppercase text-slate-700">
+                NO ALLOTTED ITEMS
               </p>
               <p className="text-xs text-slate-500 mt-1">
-                Click &ldquo;+ Add Item&rdquo; above to assign devices to{' '}
-                {displayName}.
+                Use Assign &amp; Return or + ADD ITEM above to allot equipment.
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-2.5">
-              {assignedCategories.map((cat) => {
-                const item = normalized.assets[cat.key];
-                const Icon = CATEGORY_ICONS[cat.key] || Laptop;
-                const isEditing = editingKey === cat.key;
-                const itemDamaged = /damage/i.test(item.model || '');
-
-                const targetPayload = {
-                  kind: 'standard',
-                  categoryKey: cat.key,
-                  categoryLabel: cat.label,
-                  model: item.model,
-                  maxQty: Math.max(1, Number(item.qty) || 1),
-                };
-
-                return (
-                  <div
-                    key={cat.key}
-                    className={`p-3.5 rounded-xl border transition-colors ${
-                      itemDamaged
-                        ? 'bg-rose-50/50 border-rose-200'
-                        : 'bg-white border-[#E5E7EB] hover:border-slate-300'
-                    }`}
-                  >
-                    {isEditing ? (
-                      <div className="space-y-3">
-                        <div className="flex items-center gap-2 text-xs font-bold text-[#EA580C]">
-                          <Icon className="w-4 h-4" />
-                          <span>Edit {cat.label}</span>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                          <div className="sm:col-span-6">
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Model Name
-                            </label>
-                            <input
-                              type="text"
-                              value={editDraft.model}
-                              onChange={(e) =>
-                                setEditDraft((prev) => ({
-                                  ...prev,
-                                  model: e.target.value,
-                                }))
-                              }
-                              className={inputClass}
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Qty
-                            </label>
-                            <input
-                              type="number"
-                              min="1"
-                              step="1"
-                              value={editDraft.qty}
-                              onChange={(e) =>
-                                setEditDraft((prev) => ({
-                                  ...prev,
-                                  qty: e.target.value,
-                                }))
-                              }
-                              className={`${inputClass} tabular-nums`}
-                            />
-                          </div>
-                          <div className="sm:col-span-4">
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Use Status
-                            </label>
-                            <select
-                              value={editDraft.inUse ? 'yes' : 'no'}
-                              onChange={(e) =>
-                                setEditDraft((prev) => ({
-                                  ...prev,
-                                  inUse: e.target.value === 'yes',
-                                }))
-                              }
-                              className={inputClass}
-                            >
-                              <option value="yes">In Use</option>
-                              <option value="no">Not in Use</option>
-                            </select>
-                          </div>
-                          {cat.hasCode && (
-                            <div className="sm:col-span-6">
-                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                                Asset Code
-                              </label>
-                              <input
-                                type="text"
-                                value={editDraft.code}
-                                onChange={(e) =>
-                                  setEditDraft((prev) => ({
-                                    ...prev,
-                                    code: e.target.value,
-                                  }))
-                                }
-                                placeholder="Optional code"
-                                className={`${inputClass} font-mono`}
-                              />
-                            </div>
-                          )}
-                        </div>
-                        <div className="flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setEditingKey(null)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => saveEditCategory(cat)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-[#FF6B00] hover:bg-[#EA580C] cursor-pointer"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            Save
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="flex items-start gap-3 min-w-0">
-                          <div
-                            className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
-                              itemDamaged
-                                ? 'bg-rose-100 text-rose-600'
-                                : 'bg-[#FFF7ED] text-[#FF6B00] ring-1 ring-[#FFEDD5]'
-                            }`}
-                          >
-                            <Icon className="w-4 h-4" />
-                          </div>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                                {cat.label}
-                              </span>
-                              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px] font-bold tabular-nums">
-                                Qty: {item.qty}
-                              </span>
-                              {cat.hasCode && item.code && (
-                                <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[11px] font-semibold">
-                                  Code: {item.code}
-                                </span>
-                              )}
-                              {itemDamaged && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-bold">
-                                  <AlertTriangle className="w-3 h-3" />
-                                  DAMAGED
-                                </span>
-                              )}
-                            </div>
-                            <p
-                              className={`text-sm font-bold mt-0.5 break-words ${
-                                itemDamaged
-                                  ? 'text-rose-700'
-                                  : 'text-slate-900'
-                              }`}
-                            >
-                              {item.model}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap shrink-0">
-                          <StatusBadge
-                            status={item.inUse ? 'In Use' : 'Not in Use'}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => openReturnPrompt(targetPayload)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 transition-colors cursor-pointer"
-                            title="Return to Stock"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>Return</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openDamagePrompt(targetPayload)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200/80 transition-colors cursor-pointer"
-                            title="Mark Damaged"
-                          >
-                            <AlertTriangle className="w-3 h-3" />
-                            <span>Damage</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => startEditCategory(cat.key)}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-[#EA580C] hover:bg-[#FFF7ED] transition-colors cursor-pointer"
-                            title={`Edit ${cat.label}`}
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openDeletePrompt(targetPayload)}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                            title={`Delete ${cat.label}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              {/* Custom Typed Category Cards */}
-              {customItems.map((item) => {
-                const isEditing = editingKey === `custom:${item.id}`;
-                const itemDamaged =
-                  /damage/i.test(item.model || '') ||
-                  /damage/i.test(item.category || '');
-
-                const targetPayload = {
-                  kind: 'custom',
-                  customId: item.id,
-                  categoryLabel: item.category,
-                  model: item.model,
-                  maxQty: Math.max(1, Number(item.qty) || 1),
-                };
-
-                return (
-                  <div
-                    key={item.id}
-                    className={`p-3.5 rounded-xl border transition-colors ${
-                      itemDamaged
-                        ? 'bg-rose-50/50 border-rose-200'
-                        : 'bg-white border-[#E5E7EB] hover:border-slate-300'
-                    }`}
-                  >
-                    {isEditing ? (
-                      <div className="space-y-3">
-                        <div className="flex items-center gap-2 text-xs font-bold text-[#EA580C]">
-                          <Package className="w-4 h-4" />
-                          <span>Edit Item</span>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                          <div className="sm:col-span-4">
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Category
-                            </label>
-                            <input
-                              type="text"
-                              value={editDraft.category}
-                              onChange={(e) =>
-                                setEditDraft((prev) => ({
-                                  ...prev,
-                                  category: e.target.value,
-                                }))
-                              }
-                              className={inputClass}
-                            />
-                          </div>
-                          <div className="sm:col-span-4">
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Model Name
-                            </label>
-                            <input
-                              type="text"
-                              value={editDraft.model}
-                              onChange={(e) =>
-                                setEditDraft((prev) => ({
-                                  ...prev,
-                                  model: e.target.value,
-                                }))
-                              }
-                              className={inputClass}
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Qty
-                            </label>
-                            <input
-                              type="number"
-                              min="1"
-                              step="1"
-                              value={editDraft.qty}
-                              onChange={(e) =>
-                                setEditDraft((prev) => ({
-                                  ...prev,
-                                  qty: e.target.value,
-                                }))
-                              }
-                              className={`${inputClass} tabular-nums`}
-                            />
-                          </div>
-                          <div className="sm:col-span-2">
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              Status
-                            </label>
-                            <select
-                              value={editDraft.inUse ? 'yes' : 'no'}
-                              onChange={(e) =>
-                                setEditDraft((prev) => ({
-                                  ...prev,
-                                  inUse: e.target.value === 'yes',
-                                }))
-                              }
-                              className={inputClass}
-                            >
-                              <option value="yes">In Use</option>
-                              <option value="no">Not in Use</option>
-                            </select>
-                          </div>
-                        </div>
-                        <div className="flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setEditingKey(null)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => saveEditCustom(item.id)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-[#FF6B00] hover:bg-[#EA580C] cursor-pointer"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            Save
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="flex items-start gap-3 min-w-0">
-                          <div
-                            className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
-                              itemDamaged
-                                ? 'bg-rose-100 text-rose-600'
-                                : 'bg-[#FFF7ED] text-[#FF6B00] ring-1 ring-[#FFEDD5]'
-                            }`}
-                          >
-                            <Package className="w-4 h-4" />
-                          </div>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                                {item.category}
-                              </span>
-                              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[11px] font-bold tabular-nums">
-                                Qty: {item.qty}
-                              </span>
-                              {itemDamaged && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-bold">
-                                  <AlertTriangle className="w-3 h-3" />
-                                  DAMAGED
-                                </span>
-                              )}
-                            </div>
-                            <p
-                              className={`text-sm font-bold mt-0.5 break-words ${
-                                itemDamaged
-                                  ? 'text-rose-700'
-                                  : 'text-slate-900'
-                              }`}
-                            >
-                              {item.model}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap shrink-0">
-                          <StatusBadge
-                            status={item.inUse ? 'In Use' : 'Not in Use'}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => openReturnPrompt(targetPayload)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 transition-colors cursor-pointer"
-                            title="Return to Stock"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>Return</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openDamagePrompt(targetPayload)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200/80 transition-colors cursor-pointer"
-                            title="Mark Damaged"
-                          >
-                            <AlertTriangle className="w-3 h-3" />
-                            <span>Damage</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => startEditCustom(item)}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-[#EA580C] hover:bg-[#FFF7ED] transition-colors cursor-pointer"
-                            title={`Edit ${item.category}`}
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openDeletePrompt(targetPayload)}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                            title={`Delete ${item.category}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Additional Assets Section */}
-        {additionalItems.length > 0 && (
-          <div className="space-y-2.5">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#FF6B00]" />
-              Additional Assets ({additionalItems.length})
-            </h3>
-            <div className="space-y-2">
-              {additionalItems.map((extra, idx) => {
-                const extraDamaged = /damage/i.test(extra || '');
-                const targetPayload = {
-                  kind: 'additional',
-                  additionalIdx: idx,
-                  categoryLabel: 'Additional Gear',
-                  model: extra,
-                  maxQty: 1,
-                };
-                return (
-                  <div
-                    key={`${extra}-${idx}`}
-                    className={`px-3.5 py-2.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
-                      extraDamaged
-                        ? 'bg-rose-50/60 border-rose-200'
-                        : 'bg-[#FFF7ED]/50 border-[#FED7AA]'
-                    }`}
-                  >
-                    {editingAdditionalIdx === idx ? (
-                      <div className="flex items-center gap-2 flex-1">
-                        <input
-                          type="text"
-                          value={additionalDraft}
-                          onChange={(e) => setAdditionalDraft(e.target.value)}
-                          className={inputClass}
-                          autoFocus
-                        />
-                        <button
-                          type="button"
-                          onClick={() => saveEditAdditional(idx)}
-                          className="p-1.5 rounded-lg bg-[#FF6B00] text-white hover:bg-[#EA580C] cursor-pointer"
-                          title="Save"
-                        >
-                          <Check className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditingAdditionalIdx(null)}
-                          className="p-1.5 rounded-lg bg-white border border-slate-300 text-slate-600 hover:bg-slate-50 cursor-pointer"
-                          title="Cancel"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-                          <span
-                            className={`text-sm font-semibold break-words ${
-                              extraDamaged ? 'text-rose-700' : 'text-slate-900'
-                            }`}
-                          >
-                            {extra}
-                          </span>
-                          <span className="px-2 py-0.5 rounded-full bg-white text-slate-700 border border-slate-200 text-[11px] font-bold tabular-nums">
-                            Qty: 1
-                          </span>
-                          <StatusBadge
-                            status={extraDamaged ? 'Damaged' : 'In Use'}
-                          />
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => openReturnPrompt(targetPayload)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 transition-colors cursor-pointer"
-                            title="Return to Stock"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>Return</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openDamagePrompt(targetPayload)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200/80 transition-colors cursor-pointer"
-                            title="Mark Damaged"
-                          >
-                            <AlertTriangle className="w-3 h-3" />
-                            <span>Damage</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPendingAction(null);
-                              setEditingAdditionalIdx(idx);
-                              setAdditionalDraft(extra);
-                            }}
-                            className="p-1.5 rounded-lg text-slate-500 hover:text-[#EA580C] hover:bg-white transition-colors cursor-pointer"
-                            title="Edit additional asset"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openDeletePrompt(targetPayload)}
-                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                            title="Delete additional asset"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Handover-tracked Individual Assets (if any linked via Assign & Return) */}
-        {individualAssets.length > 0 && (
-          <div className="space-y-2 pt-2 border-t border-slate-100">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Individual Tracked Assets ({individualAssets.length})
-            </h3>
-            <div className="divide-y divide-slate-100 border border-[#E5E7EB] rounded-xl overflow-hidden">
-              {individualAssets.map((asset) => (
+            <div className="p-3 space-y-2 max-h-[360px] overflow-y-auto bg-[#FAFAFA]/70">
+              {unifiedItems.map((row) => (
                 <div
-                  key={asset.id}
-                  className="p-3 flex items-center justify-between gap-3 bg-white"
+                  key={row.rowKey}
+                  className="px-3.5 py-2.5 rounded-xl bg-white border border-[#E5E7EB] hover:border-[#FED7AA] hover:bg-[#FFF7ED]/30 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
                 >
-                  <div>
-                    <p className="text-sm font-semibold text-slate-900">
-                      {asset.name}{' '}
-                      <span className="font-mono text-xs text-slate-500">
-                        ({asset.id})
+                  <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA] font-mono text-[11px] font-bold tabular-nums shrink-0">
+                      {row.badge}
+                    </span>
+                    <div className="min-w-0">
+                      <span className="font-bold text-slate-900 text-[13px]">
+                        {row.title}
                       </span>
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      {asset.category} · Serial:{' '}
-                      <span className="font-mono">{asset.serialNumber}</span>
-                    </p>
+                      {row.subtitle && (
+                        <span className="ml-1.5 text-slate-600 font-medium text-xs">
+                          · {row.subtitle}
+                        </span>
+                      )}
+                      {row.qty > 1 && (
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold tabular-nums">
+                          QTY: {row.qty}
+                        </span>
+                      )}
+                      {row.date && (
+                        <span className="ml-2 text-[11px] text-slate-400 tabular-nums">
+                          ({formatDisplayDate(row.date)})
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-right">
-                    <p className="text-xs font-bold text-slate-900 tabular-nums">
-                      {formatINR(asset.cost)}
-                    </p>
-                    <StatusBadge status={asset.status} className="mt-1" />
+
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <StatusBadge status={row.status} className="uppercase" />
+                    <button
+                      type="button"
+                      onClick={() => openReturnPrompt(row)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-bold uppercase transition-colors cursor-pointer"
+                      title={`Return ${row.badge} to Available stock`}
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>RETURN</span>
+                    </button>
+                    {row.status !== 'DAMAGED' && (
+                      <button
+                        type="button"
+                        onClick={() => openDamagePrompt(row)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold uppercase transition-colors cursor-pointer"
+                        title={`Flag ${row.badge} as damaged`}
+                      >
+                        <AlertTriangle className="w-3 h-3" />
+                        <span>DAMAGED</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </Modal>
   );

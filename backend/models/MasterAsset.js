@@ -8,6 +8,13 @@ const MasterAssetSchema = new mongoose.Schema(
       unique: true,
       index: true,
       trim: true,
+      uppercase: true,
+    },
+    assetId: {
+      type: String,
+      index: true,
+      trim: true,
+      uppercase: true,
     },
     name: { type: String, required: true, trim: true },
     aOffice: { type: Number, default: 0, min: 0 },
@@ -27,6 +34,13 @@ const MasterAssetSchema = new mongoose.Schema(
 );
 
 MasterAssetSchema.pre('validate', function computeTotals(next) {
+  const resolvedCode = String(this.assetId || this.id || '')
+    .trim()
+    .toUpperCase();
+  if (resolvedCode) {
+    this.id = resolvedCode;
+    this.assetId = resolvedCode;
+  }
   this.aOffice = Math.max(0, Number(this.aOffice) || 0);
   this.bOffice = Math.max(0, Number(this.bOffice) || 0);
   this.cOffice = Math.max(0, Number(this.cOffice) || 0);
@@ -48,10 +62,16 @@ MasterAssetSchema.pre('validate', function computeTotals(next) {
 MasterAssetSchema.pre('findOneAndUpdate', function syncTotalsOnUpdate(next) {
   const update = this.getUpdate() || {};
   const target = update.$set ? update.$set : update;
-  if (
-    target.total !== undefined &&
-    target.unitAmount !== undefined
-  ) {
+  if (target.assetId !== undefined || target.id !== undefined) {
+    const resolvedCode = String(target.assetId || target.id || '')
+      .trim()
+      .toUpperCase();
+    if (resolvedCode) {
+      target.id = resolvedCode;
+      target.assetId = resolvedCode;
+    }
+  }
+  if (target.total !== undefined && target.unitAmount !== undefined) {
     const qty = Math.max(0, Number(target.total) || 0);
     const unit = Math.max(0, Number(target.unitAmount) || 0);
     target.unitAmount = unit;

@@ -27,9 +27,13 @@ export function getAssetTotalAmount(item) {
 }
 
 export function normalizeMasterAsset(item) {
+  const code = String(item?.assetId || item?.code || item?.id || '')
+    .trim()
+    .toUpperCase();
   const normalized = {
     ...item,
-    id: String(item?.id ?? '').trim().toUpperCase(),
+    id: code,
+    assetId: code,
     name: String(item?.name ?? '').trim().toUpperCase(),
     aBlock: Math.max(0, Number(item?.aBlock || 0) || 0),
     bBlock: Math.max(0, Number(item?.bBlock || 0) || 0),
@@ -47,10 +51,11 @@ export function normalizeMasterAsset(item) {
   };
 }
 
-function suggestNextMasterAssetId(masterAssets) {
+export function suggestNextMasterAssetId(masterAssets) {
   let maxNum = 0;
   for (const item of masterAssets) {
-    const match = /^MA-(\d+)$/i.exec(item.id || '');
+    const candidate = item?.assetId || item?.id || '';
+    const match = /^MA-(\d+)$/i.exec(candidate);
     if (match) {
       const n = parseInt(match[1], 10);
       if (n > maxNum) maxNum = n;

@@ -12,6 +12,16 @@ import { TrackedAsset } from './models/TrackedAsset.js';
 import { Handover } from './models/Handover.js';
 import { MaintenanceLog } from './models/MaintenanceLog.js';
 import { Purchase } from './models/Purchase.js';
+import { AssetUnit } from './models/AssetUnit.js';
+import {
+  backfillAssetUnits,
+  createAvailableUnitsForMaster,
+  ensureUnitsForAsset,
+  lockUnitsForEmployee,
+  releaseUnitsFromEmployee,
+  sortUnitsById,
+  syncUnitsForMasterEdit,
+} from './services/unitService.js';
 import {
   ALLOTMENT_CATEGORIES,
   hasEmployeeDamageFlag,
@@ -102,8 +112,10 @@ function parseMasterBody(body = {}) {
   const total = aOffice + bOffice + cOffice + lansloom + registeredOffice + stock;
   const unitAmount = Math.max(0, Number(body.unitAmount ?? 0) || 0);
   const totalAmount = total * unitAmount;
+  const code = toUpperClean(body.assetId || body.code || body.id);
   return {
-    id: toUpperClean(body.id),
+    id: code,
+    assetId: code,
     name: toUpperClean(body.name),
     aOffice,
     bOffice,
@@ -120,7 +132,8 @@ function parseMasterBody(body = {}) {
 function suggestNextMasterId(masterDocs) {
   let maxNum = 0;
   for (const item of masterDocs) {
-    const match = /^MA-(\d+)$/i.exec(item.id || '');
+    const candidate = item?.assetId || item?.id || '';
+    const match = /^MA-(\d+)$/i.exec(candidate);
     if (match) {
       const n = parseInt(match[1], 10);
       if (n > maxNum) maxNum = n;
@@ -179,7 +192,19 @@ app.get('/api/health', async (_req, res) => {
 
 app.use('/api', ensureDbMiddleware);
 
+async function ensureUnitsBackfilledOnce() {
+  const [unitCount, masterCount] = await Promise.all([
+    AssetUnit.estimatedDocumentCount(),
+    MasterAsset.estimatedDocumentCount(),
+  ]);
+  if (unitCount === 0 && masterCount > 0) {
+    await backfillAssetUnits();
+  }
+}
+
 async function fetchFullState() {
+  await ensureUnitsBackfilledOnce();
+
   const [
     employeesRaw,
     masterAssetsRaw,
@@ -187,6 +212,7 @@ async function fetchFullState() {
     handovers,
     maintenanceLogs,
     purchases,
+    assetUnitsRaw,
   ] = await Promise.all([
     Employee.find().lean(),
     MasterAsset.find().lean(),
@@ -194,6 +220,7 @@ async function fetchFullState() {
     Handover.find().sort({ createdAt: -1 }).lean(),
     MaintenanceLog.find().sort({ createdAt: -1 }).lean(),
     Purchase.find().sort({ createdAt: -1 }).lean(),
+    AssetUnit.find().lean(),
   ]);
 
   return {
@@ -203,6 +230,7 @@ async function fetchFullState() {
     handovers,
     maintenanceLogs,
     purchases,
+    assetUnits: sortUnitsById(assetUnitsRaw),
   };
 }
 
@@ -291,7 +319,23 @@ app.delete('/api/employees/:id', async (req, res, next) => {
   }
 });
 
-// 4. Master Assets CRUD
+// 4. Master Assets & Unique Asset Units CRUD
+app.get('/api/units', async (req, res, next) => {
+  try {
+    await ensureUnitsBackfilledOnce();
+    const filter = {};
+    if (req.query.assetId) filter.assetId = toUpperClean(req.query.assetId);
+    if (req.query.employeeId) {
+      filter.assignedToEmployeeId = toUpperClean(req.query.employeeId);
+    }
+    if (req.query.status) filter.status = toUpperClean(req.query.status);
+    const rows = await AssetUnit.find(filter).lean();
+    res.json(sortUnitsById(rows));
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.get('/api/master-assets', async (_req, res, next) => {
   try {
     const rows = await MasterAsset.find().lean();
@@ -307,19 +351,42 @@ app.post('/api/master-assets', async (req, res, next) => {
     if (!payload.name) {
       return res.status(400).json({ error: 'Master asset name is required' });
     }
-    if (!payload.id) {
-      const existing = await MasterAsset.find({}, { id: 1 }).lean();
-      payload.id = suggestNextMasterId(existing);
-    } else {
-      const dup = await MasterAsset.findOne({ id: payload.id }).lean();
-      if (dup) {
-        return res
-          .status(409)
-          .json({ error: `Master Asset ID "${payload.id}" already exists` });
+
+    const result = await runAtomic(async (session) => {
+      const opts = session ? { session } : {};
+      if (!payload.id) {
+        const existing = await MasterAsset.find(
+          {},
+          { id: 1, assetId: 1 },
+          opts
+        ).lean();
+        const nextCode = suggestNextMasterId(existing);
+        payload.id = nextCode;
+        payload.assetId = nextCode;
+      } else {
+        const dup = await MasterAsset.findOne(
+          { $or: [{ id: payload.id }, { assetId: payload.id }] },
+          null,
+          opts
+        ).lean();
+        if (dup) {
+          const err = new Error(`Master Asset ID "${payload.id}" already exists`);
+          err.status = 409;
+          throw err;
+        }
       }
-    }
-    const created = await MasterAsset.create(payload);
-    res.status(201).json(created);
+
+      const [created] = await MasterAsset.create([payload], opts);
+      const createdObj = created.toObject();
+      const createdUnits = await createAvailableUnitsForMaster(
+        createdObj,
+        createdObj.total,
+        { location: createdObj.stock > 0 ? 'STOCK' : 'A OFFICE', session }
+      );
+      return { ...createdObj, createdUnits };
+    });
+
+    res.status(201).json(result);
   } catch (err) {
     if (err?.code === 11000) {
       return res.status(409).json({ error: 'Master Asset ID already exists' });
@@ -330,30 +397,88 @@ app.post('/api/master-assets', async (req, res, next) => {
 
 app.put('/api/master-assets/:id', async (req, res, next) => {
   try {
-    const payload = parseMasterBody({ ...req.body, id: req.params.id });
+    const lookupId = toUpperClean(req.params.id);
+    const requestedCode = toUpperClean(
+      req.body?.assetId || req.body?.code || req.body?.id || lookupId
+    );
+    const payload = parseMasterBody({
+      ...req.body,
+      id: requestedCode || lookupId,
+      assetId: requestedCode || lookupId,
+    });
     if (!payload.name) {
       return res.status(400).json({ error: 'Master asset name is required' });
     }
-    const updated = await MasterAsset.findOneAndUpdate(
-      { id: payload.id },
-      { $set: payload },
-      { new: true, upsert: true, runValidators: true }
-    ).lean();
-    res.json(updated);
+
+    const result = await runAtomic(async (session) => {
+      const opts = session ? { session } : {};
+      if (payload.id !== lookupId) {
+        const conflict = await MasterAsset.findOne(
+          { $or: [{ id: payload.id }, { assetId: payload.id }] },
+          null,
+          opts
+        ).lean();
+        if (conflict && toUpperClean(conflict.id) !== lookupId) {
+          const err = new Error(
+            `Master Asset ID "${payload.id}" already exists`
+          );
+          err.status = 409;
+          throw err;
+        }
+        // Migrate existing unit assetId prefix when renamed
+        const oldUnits = await AssetUnit.find({ assetId: lookupId }, null, opts).lean();
+        for (const u of oldUnits) {
+          const suffix = u.unitId.replace(new RegExp(`^${lookupId}`, 'i'), '');
+          await AssetUnit.updateOne(
+            { _id: u._id },
+            {
+              $set: {
+                assetId: payload.id,
+                unitId: `${payload.id}${suffix}`,
+                assetName: payload.name,
+              },
+            },
+            opts
+          );
+        }
+      }
+
+      const updated = await MasterAsset.findOneAndUpdate(
+        { $or: [{ id: lookupId }, { assetId: lookupId }] },
+        { $set: payload },
+        { new: true, upsert: true, runValidators: true, ...opts }
+      ).lean();
+
+      const units = await syncUnitsForMasterEdit(updated, { session });
+      return { ...updated, units };
+    });
+
+    res.json(result);
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'Master Asset ID already exists' });
+    }
     next(err);
   }
 });
 
 app.delete('/api/master-assets/:id', async (req, res, next) => {
   try {
-    const deleted = await MasterAsset.findOneAndDelete({
-      id: req.params.id,
-    }).lean();
+    const lookupId = toUpperClean(req.params.id);
+    const deleted = await runAtomic(async (session) => {
+      const opts = session ? { session } : {};
+      const doc = await MasterAsset.findOneAndDelete(
+        { $or: [{ id: lookupId }, { assetId: lookupId }] },
+        opts
+      ).lean();
+      if (!doc) return null;
+      await AssetUnit.deleteMany({ assetId: toUpperClean(doc.assetId || doc.id) }, opts);
+      return doc;
+    });
     if (!deleted) {
       return res.status(404).json({ error: 'Master asset not found' });
     }
-    res.json({ ok: true, deletedId: req.params.id });
+    res.json({ ok: true, deletedId: lookupId });
   } catch (err) {
     next(err);
   }
@@ -548,185 +673,328 @@ app.post('/api/handovers', async (req, res, next) => {
   }
 });
 
-// Atomic Assign Asset to Employee (direct entry or optional master stock sync)
-app.post('/api/handovers/assign', async (req, res, next) => {
-  try {
-    const payload = req.body || {};
-    const qtyToAssign = Math.max(1, Number(payload.qty) || 1);
-    const assetName = String(
-      payload.assetName || payload.model || payload.masterAssetName || ''
-    ).trim();
-    const categoryLabel = String(payload.category || '').trim();
+// Atomic Assign Asset to Employee with strict conditional double-assignment lock + rollback
+async function handleAtomicAssign(req, res) {
+  let lockedUnits = [];
+  let previousEmployeeSnapshot = null;
+  let resolvedEmployeeIdForRollback = '';
 
-    if (!payload.employeeId) {
+  try {
+    await ensureUnitsBackfilledOnce();
+    const payload = req.body || {};
+    const rawEmpInput = String(payload.employeeId || req.params.id || '').trim();
+    const employeeId = toUpperClean(rawEmpInput);
+    const requestedAssetId = toUpperClean(
+      payload.assetId || payload.masterAssetId
+    );
+    const requestedUnitIds = Array.isArray(payload.unitIds)
+      ? payload.unitIds.map(toUpperClean).filter(Boolean)
+      : payload.unitId
+      ? [toUpperClean(payload.unitId)]
+      : [];
+    const qtyToAssign = Math.max(
+      1,
+      requestedUnitIds.length > 0
+        ? requestedUnitIds.length
+        : Number(payload.qty ?? payload.quantity) || 1
+    );
+    const assetNameInput = toUpperClean(
+      payload.assetName || payload.model || payload.masterAssetName
+    );
+    const categoryLabel = toUpperClean(payload.category);
+
+    if (!rawEmpInput) {
       return res.status(400).json({ error: 'employeeId is required' });
     }
-    if (!assetName && !payload.masterAssetId) {
-      return res.status(400).json({ error: 'Asset name is required' });
+    if (!requestedAssetId && requestedUnitIds.length === 0 && !assetNameInput) {
+      return res
+        .status(400)
+        .json({ error: 'Select an MA-XX asset or Unit ID to assign.' });
     }
+
+    // 1. Lookup Employee safely by employeeId (EMP-001) or Mongo _id
+    const empFilter = mongoose.Types.ObjectId.isValid(rawEmpInput)
+      ? { $or: [{ id: employeeId }, { _id: rawEmpInput }] }
+      : { id: employeeId };
+    const empDoc = await Employee.findOne(empFilter).lean();
+    if (!empDoc) {
+      return res
+        .status(404)
+        .json({ error: `Employee "${employeeId}" not found` });
+    }
+
+    // 2. Resolve MasterAsset by MA-XX, by unitId, or by assetName
+    let matchedMaster = null;
+    if (requestedAssetId) {
+      matchedMaster = await MasterAsset.findOne({
+        $or: [{ id: requestedAssetId }, { assetId: requestedAssetId }],
+      }).lean();
+    } else if (requestedUnitIds.length > 0) {
+      const firstUnit = await AssetUnit.findOne({
+        unitId: requestedUnitIds[0],
+      }).lean();
+      if (firstUnit) {
+        matchedMaster = await MasterAsset.findOne({
+          $or: [{ id: firstUnit.assetId }, { assetId: firstUnit.assetId }],
+        }).lean();
+      }
+    } else if (assetNameInput) {
+      const allMasters = await MasterAsset.find({}).lean();
+      matchedMaster = findMatchingMasterAsset(allMasters, {
+        categoryLabel,
+        itemName: assetNameInput,
+      });
+    }
+
+    if (!matchedMaster) {
+      return res.status(404).json({
+        error: `Asset "${requestedAssetId || assetNameInput}" not found in Master Inventory. Add it in All Assets or Purchases first.`,
+      });
+    }
+
+    const resolvedAssetId = toUpperClean(
+      matchedMaster.assetId || matchedMaster.id
+    );
+    const resolvedAssetName = toUpperClean(matchedMaster.name);
+    const assignDate = payload.date || getTodayISO();
+    const modelDetail = toUpperClean(
+      payload.modelDetail || payload.model || resolvedAssetName
+    );
+    const cleanNotes = toUpperClean(payload.notes || payload.conditionNotes);
+
+    // 3. Ensure units exist for this specific MasterAsset (idempotent backfill if empty)
+    await ensureUnitsForAsset(matchedMaster);
+
+    // 4. Atomically lock AVAILABLE unique unit(s) via conditional findOneAndUpdate
+    //    (throws 409 NO AVAILABLE UNIT TO LOCK if unavailable / already assigned)
+    lockedUnits = await lockUnitsForEmployee({
+      assetId: resolvedAssetId,
+      qty: qtyToAssign,
+      unitIds: requestedUnitIds,
+      employeeId: empDoc.id,
+      employeeName: empDoc.name,
+      date: assignDate,
+      modelDetail,
+      notes: cleanNotes,
+    });
+
+    const lockedUnitIds = lockedUnits.map((u) => u.unitId);
+
+    // 5. Sync Employee allotted assets register (preserving existing structure)
+    previousEmployeeSnapshot = normalizeEmployee(empDoc);
+    resolvedEmployeeIdForRollback = empDoc.id;
+
+    const norm = normalizeEmployee(empDoc);
+    const nextAssets = { ...norm.assets };
+    const mappedCatKey =
+      mapMasterNameToAllotmentCategory(categoryLabel) ||
+      mapMasterNameToAllotmentCategory(resolvedAssetName);
+
+    if (mappedCatKey) {
+      const existing = nextAssets[mappedCatKey];
+      if (existing) {
+        nextAssets[mappedCatKey] = {
+          ...existing,
+          qty: (Number(existing.qty) || 1) + lockedUnits.length,
+          model: existing.model
+            .toLowerCase()
+            .includes(modelDetail.toLowerCase())
+            ? existing.model
+            : `${existing.model}, ${modelDetail}`,
+          inUse: true,
+        };
+      } else {
+        nextAssets[mappedCatKey] = {
+          model: modelDetail,
+          qty: lockedUnits.length,
+          inUse: true,
+        };
+      }
+    } else {
+      const existingCustom = Array.isArray(nextAssets.custom)
+        ? nextAssets.custom
+        : [];
+      nextAssets.custom = [
+        ...existingCustom,
+        ...lockedUnits.map((u) => ({
+          id: u.unitId,
+          category: categoryLabel || resolvedAssetName,
+          model: modelDetail,
+          qty: 1,
+          code: u.unitId,
+          inUse: true,
+        })),
+      ];
+    }
+
+    const updatedEmployee = await Employee.findOneAndUpdate(
+      { id: empDoc.id },
+      { $set: normalizeEmployee({ ...norm, assets: nextAssets }) },
+      { new: true, runValidators: true }
+    ).lean();
+
+    // 6. Log handover record with exact locked Unit IDs
+    const noteParts = [`UNITS: ${lockedUnitIds.join(', ')}`];
+    if (lockedUnits.length > 1) noteParts.push(`QTY: ${lockedUnits.length}`);
+    if (cleanNotes) noteParts.push(cleanNotes);
+
+    const handover = await Handover.create({
+      date: assignDate,
+      action: 'Assign asset',
+      employeeId: toUpperClean(empDoc.id),
+      employeeName: toUpperClean(empDoc.name),
+      assetId: resolvedAssetId,
+      assetName: `${resolvedAssetName} (${lockedUnitIds.join(', ')})`,
+      qty: lockedUnits.length,
+      conditionNotes: noteParts.join(' · '),
+    });
+
+    return res.status(201).json({
+      employee: updatedEmployee,
+      masterAsset: matchedMaster,
+      lockedUnits,
+      handover: handover.toObject(),
+    });
+  } catch (err) {
+    // Compensating rollback so no partial lock or stale employee edit is ever left behind
+    if (lockedUnits.length > 0) {
+      await AssetUnit.updateMany(
+        { unitId: { $in: lockedUnits.map((u) => u.unitId) } },
+        {
+          $set: {
+            status: 'AVAILABLE',
+            assignedToEmployeeId: null,
+            assignedToEmployeeName: '',
+            assignedDate: '',
+            location: 'STOCK',
+          },
+        }
+      ).catch((rbErr) =>
+        console.error('[Assign Rollback] Failed to unlock units:', rbErr)
+      );
+    }
+    if (previousEmployeeSnapshot && resolvedEmployeeIdForRollback) {
+      await Employee.findOneAndUpdate(
+        { id: resolvedEmployeeIdForRollback },
+        { $set: previousEmployeeSnapshot }
+      ).catch((rbErr) =>
+        console.error('[Assign Rollback] Failed to restore employee:', rbErr)
+      );
+    }
+
+    const status =
+      err?.status ||
+      (err?.name === 'ValidationError' || err?.name === 'CastError' ? 400 : 500);
+    console.error('[POST /api/handovers/assign Error]', {
+      status,
+      message: err?.message,
+      name: err?.name,
+      code: err?.code,
+      stack: err?.stack,
+    });
+    return res.status(status).json({
+      error: err?.message || 'Failed to assign asset unit',
+      message: err?.message || 'Failed to assign asset unit',
+    });
+  }
+}
+
+app.post('/api/handovers/assign', handleAtomicAssign);
+app.post('/api/handover/assign', handleAtomicAssign);
+app.post('/api/employees/:id/assets', handleAtomicAssign);
+
+// Atomic Return to Stock (or REPAIR / DAMAGED) endpoint — releases locked Unit IDs
+async function handleAtomicReturn(req, res, next) {
+  try {
+    await ensureUnitsBackfilledOnce();
+    const payload = req.body || {};
+    const requestedUnitIds = Array.isArray(payload.unitIds)
+      ? payload.unitIds.map(toUpperClean).filter(Boolean)
+      : payload.unitId
+      ? [toUpperClean(payload.unitId)]
+      : [];
+    const qtyToReturn = Math.max(
+      1,
+      requestedUnitIds.length > 0
+        ? requestedUnitIds.length
+        : Number(payload.qty ?? payload.quantity) || 1
+    );
+    const returnStatus = ['AVAILABLE', 'REPAIR', 'DAMAGED'].includes(
+      toUpperClean(payload.returnStatus || payload.condition)
+    )
+      ? toUpperClean(payload.returnStatus || payload.condition)
+      : 'AVAILABLE';
 
     const result = await runAtomic(async (session) => {
       const opts = session ? { session } : {};
 
-      const empDoc = await Employee.findOne(
-        { id: payload.employeeId },
-        null,
-        opts
-      ).lean();
-      if (!empDoc) {
-        const err = new Error('Employee not found');
-        err.status = 404;
-        throw err;
-      }
-
-      // 1. Optional Master Inventory stock sync (never blocks direct assignment)
+      // 1. Identify MasterAsset (from unitIds, explicit assetId, or name match)
       let matchedMaster = null;
-      let updatedMaster = null;
-      if (payload.masterAssetId) {
-        matchedMaster = await MasterAsset.findOne(
-          { id: payload.masterAssetId },
+      let explicitUnits = [];
+      if (requestedUnitIds.length > 0) {
+        explicitUnits = await AssetUnit.find(
+          { unitId: { $in: requestedUnitIds } },
           null,
           opts
         ).lean();
-      } else {
-        const allMasters = await MasterAsset.find({}, null, opts).lean();
-        matchedMaster = findMatchingMasterAsset(allMasters, {
-          categoryLabel,
-          itemName: assetName,
-        });
+        if (explicitUnits.length > 0) {
+          matchedMaster = await MasterAsset.findOne(
+            {
+              $or: [
+                { id: explicitUnits[0].assetId },
+                { assetId: explicitUnits[0].assetId },
+              ],
+            },
+            null,
+            opts
+          ).lean();
+        }
       }
 
-      if (matchedMaster && (Number(matchedMaster.stock) || 0) > 0) {
-        const deducted = Math.min(Number(matchedMaster.stock) || 0, qtyToAssign);
-        const nextStock = Math.max(0, (Number(matchedMaster.stock) || 0) - deducted);
-        const nextTotal =
-          (Number(matchedMaster.aOffice) || 0) +
-          (Number(matchedMaster.bOffice) || 0) +
-          (Number(matchedMaster.cOffice) || 0) +
-          (Number(matchedMaster.lansloom) || 0) +
-          (Number(matchedMaster.registeredOffice) || 0) +
-          nextStock;
-        const unitAmount = Math.max(0, Number(matchedMaster.unitAmount) || 0);
-
-        updatedMaster = await MasterAsset.findOneAndUpdate(
-          { id: matchedMaster.id },
-          {
-            $set: {
-              stock: nextStock,
-              total: nextTotal,
-              unitAmount,
-              totalAmount: nextTotal * unitAmount,
-            },
-          },
-          { new: true, ...opts }
+      if (!matchedMaster && (payload.assetId || payload.masterAssetId)) {
+        const targetId = toUpperClean(payload.assetId || payload.masterAssetId);
+        matchedMaster = await MasterAsset.findOne(
+          { $or: [{ id: targetId }, { assetId: targetId }] },
+          null,
+          opts
         ).lean();
       }
 
-      // 2. Add/increment on Employee allotted assets
-      const norm = normalizeEmployee(empDoc);
-      const nextAssets = { ...norm.assets };
-      const resolvedModel = toUpperClean(
-        assetName || matchedMaster?.name || 'ASSET'
+      if (!matchedMaster) {
+        const allMasters = await MasterAsset.find({}, null, opts).lean();
+        matchedMaster = findMatchingMasterAsset(allMasters, {
+          categoryKey: payload.categoryKey || '',
+          categoryLabel: payload.categoryLabel || '',
+          itemName: payload.model || payload.assetName || '',
+        });
+      }
+
+      const resolvedEmpId = toUpperClean(
+        payload.employeeId || explicitUnits[0]?.assignedToEmployeeId
       );
-      const upperCatLabel = toUpperClean(categoryLabel);
-      const mappedCatKey =
-        mapMasterNameToAllotmentCategory(upperCatLabel) ||
-        mapMasterNameToAllotmentCategory(resolvedModel);
-
-      if (mappedCatKey) {
-        const existing = nextAssets[mappedCatKey];
-        if (existing) {
-          nextAssets[mappedCatKey] = {
-            ...existing,
-            qty: (Number(existing.qty) || 1) + qtyToAssign,
-            model: existing.model
-              .toLowerCase()
-              .includes(resolvedModel.toLowerCase())
-              ? existing.model
-              : `${existing.model}, ${resolvedModel}`,
-            inUse: true,
-          };
-        } else {
-          nextAssets[mappedCatKey] = {
-            model: resolvedModel,
-            qty: qtyToAssign,
-            inUse: true,
-          };
-        }
-      } else {
-        nextAssets.custom = [
-          ...(nextAssets.custom || []),
-          {
-            id: `CUS-${Date.now()}`,
-            category: upperCatLabel || 'ASSET',
-            model: resolvedModel,
-            qty: qtyToAssign,
-            code: '',
-            inUse: true,
-          },
-        ];
-      }
-
-      const updatedEmployee = await Employee.findOneAndUpdate(
-        { id: empDoc.id },
-        { $set: normalizeEmployee({ ...norm, assets: nextAssets }) },
-        { new: true, ...opts }
-      ).lean();
-
-      // 3. Log handover record
-      const noteParts = [];
-      if (qtyToAssign > 1) noteParts.push(`QTY: ${qtyToAssign}`);
-      if (upperCatLabel) noteParts.push(`CATEGORY: ${upperCatLabel}`);
-      if (updatedMaster) {
-        noteParts.push(`STOCK UPDATED (${toUpperClean(updatedMaster.name)})`);
-      }
-      if (payload.notes || payload.conditionNotes) {
-        noteParts.push(toUpperClean(payload.notes || payload.conditionNotes));
-      }
-
-      const [handover] = await Handover.create(
-        [
-          {
-            date: payload.date || getTodayISO(),
-            action: 'Assign asset',
-            employeeId: toUpperClean(empDoc.id),
-            employeeName: toUpperClean(empDoc.name),
-            assetId: toUpperClean(matchedMaster?.id),
-            assetName: resolvedModel,
-            qty: qtyToAssign,
-            conditionNotes: noteParts.join(' · '),
-          },
-        ],
-        opts
+      const resolvedEmpName = toUpperClean(
+        payload.employeeName || explicitUnits[0]?.assignedToEmployeeName
+      );
+      const resolvedMasterId = toUpperClean(
+        matchedMaster?.assetId || matchedMaster?.id || explicitUnits[0]?.assetId
       );
 
-      return {
-        employee: updatedEmployee,
-        masterAsset: updatedMaster,
-        handover: handover.toObject(),
-      };
-    });
+      // 2. Release locked AssetUnit(s) back to AVAILABLE / REPAIR / DAMAGED
+      const releasedUnits = await releaseUnitsFromEmployee({
+        unitIds: requestedUnitIds,
+        assetId: resolvedMasterId,
+        employeeId: resolvedEmpId,
+        qty: qtyToReturn,
+        returnStatus,
+        notes: payload.notes || payload.conditionNotes || '',
+        session,
+      });
 
-    res.status(201).json(result);
-  } catch (err) {
-    next(err);
-  }
-});
-
-// Atomic Return to Stock endpoint
-app.post('/api/handovers/return', async (req, res, next) => {
-  try {
-    const payload = req.body || {};
-    const qtyToReturn = Math.max(1, Number(payload.qty) || 1);
-
-    const result = await runAtomic(async (session) => {
-      const opts = session ? { session } : {};
-
-      // 1. Update employee allotted assets (if returning an employee allotment)
+      // 3. Update employee allotted assets register
       let updatedEmployee = null;
-      if (payload.employeeId && payload.kind) {
+      if (resolvedEmpId) {
         const empDoc = await Employee.findOne(
-          { id: payload.employeeId },
+          { id: resolvedEmpId },
           null,
           opts
         ).lean();
@@ -756,6 +1024,29 @@ app.post('/api/handovers/return', async (req, res, next) => {
             nextAssets.additional = (nextAssets.additional || []).filter(
               (_, idx) => idx !== payload.additionalIdx
             );
+          } else if (matchedMaster) {
+            // Returning by unitId: decrement corresponding allotment bucket on employee
+            const mappedKey = mapMasterNameToAllotmentCategory(matchedMaster.name);
+            if (mappedKey && nextAssets[mappedKey]) {
+              const current = nextAssets[mappedKey];
+              const remaining = (Number(current.qty) || 1) - qtyToReturn;
+              nextAssets[mappedKey] =
+                remaining > 0 ? { ...current, qty: remaining } : null;
+            } else if (Array.isArray(nextAssets.custom)) {
+              const releasedIdSet = new Set(releasedUnits.map((u) => u.unitId));
+              nextAssets.custom = nextAssets.custom
+                .map((c) => {
+                  const matchesUnit =
+                    releasedIdSet.has(toUpperClean(c.id)) ||
+                    releasedIdSet.has(toUpperClean(c.code)) ||
+                    toUpperClean(c.category) === toUpperClean(matchedMaster.name) ||
+                    toUpperClean(c.model) === toUpperClean(matchedMaster.name);
+                  if (!matchesUnit) return c;
+                  const remaining = (Number(c.qty) || 1) - qtyToReturn;
+                  return remaining > 0 ? { ...c, qty: remaining } : null;
+                })
+                .filter(Boolean);
+            }
           }
 
           const candidate = normalizeEmployee({ ...norm, assets: nextAssets });
@@ -768,14 +1059,14 @@ app.post('/api/handovers/return', async (req, res, next) => {
           }
 
           updatedEmployee = await Employee.findOneAndUpdate(
-            { id: payload.employeeId },
+            { id: resolvedEmpId },
             { $set: candidate },
             { new: true, ...opts }
           ).lean();
         }
       }
 
-      // 2. If a trackedAssetId was also provided, mark it Available
+      // 4. TrackedAsset fallback if provided
       let updatedTracked = null;
       if (payload.trackedAssetId) {
         updatedTracked = await TrackedAsset.findOneAndUpdate(
@@ -785,40 +1076,11 @@ app.post('/api/handovers/return', async (req, res, next) => {
         ).lean();
       }
 
-      // 3. Increment Master Inventory stock (or create a new stock entry)
-      const allMasters = await MasterAsset.find({}, null, opts).lean();
-      const matched = findMatchingMasterAsset(allMasters, {
-        categoryKey: payload.categoryKey || '',
-        categoryLabel: payload.categoryLabel || '',
-        itemName: payload.model || payload.assetName || '',
-      });
-
-      let updatedMaster = null;
+      // 5. If no units were released and no master existed, create stock entry + units
+      let updatedMaster = matchedMaster;
       let createdNewMaster = false;
-
-      if (matched) {
-        const nextStock = (Number(matched.stock) || 0) + qtyToReturn;
-        const nextTotal =
-          (Number(matched.aOffice) || 0) +
-          (Number(matched.bOffice) || 0) +
-          (Number(matched.cOffice) || 0) +
-          (Number(matched.lansloom) || 0) +
-          (Number(matched.registeredOffice) || 0) +
-          nextStock;
-        const unitAmount = Math.max(0, Number(matched.unitAmount) || 0);
-        updatedMaster = await MasterAsset.findOneAndUpdate(
-          { id: matched.id },
-          {
-            $set: {
-              stock: nextStock,
-              total: nextTotal,
-              unitAmount,
-              totalAmount: nextTotal * unitAmount,
-            },
-          },
-          { new: true, ...opts }
-        ).lean();
-      } else {
+      if (!updatedMaster) {
+        const allMasters = await MasterAsset.find({}, null, opts).lean();
         const newId = suggestNextMasterId(allMasters);
         const isGeneric =
           !payload.categoryLabel ||
@@ -829,11 +1091,11 @@ app.post('/api/handovers/return', async (req, res, next) => {
             payload.assetName ||
             'RETURNED ASSET'
         );
-
         const [created] = await MasterAsset.create(
           [
             {
               id: newId,
+              assetId: newId,
               name: newName,
               aOffice: 0,
               bOffice: 0,
@@ -850,13 +1112,52 @@ app.post('/api/handovers/return', async (req, res, next) => {
         );
         updatedMaster = created.toObject();
         createdNewMaster = true;
+        const createdNewUnits = await createAvailableUnitsForMaster(
+          updatedMaster,
+          qtyToReturn,
+          { location: 'STOCK', session }
+        );
+        releasedUnits.push(...createdNewUnits);
       }
 
-      // 4. Create Handover history entry
+      // 6. Auto-log maintenance entry if returned as REPAIR or DAMAGED
+      let maintenanceLog = null;
+      if (returnStatus === 'REPAIR' || returnStatus === 'DAMAGED') {
+        const unitStr = releasedUnits.map((u) => u.unitId).join(', ');
+        const [mLog] = await MaintenanceLog.create(
+          [
+            {
+              date: payload.date || getTodayISO(),
+              employeeId: resolvedEmpId,
+              employeeName: resolvedEmpName,
+              assetId: toUpperClean(updatedMaster.assetId || updatedMaster.id),
+              assetName: toUpperClean(
+                `${updatedMaster.name}${unitStr ? ` (${unitStr})` : ''}`
+              ),
+              source: 'employee-allotment',
+              issue: toUpperClean(
+                payload.notes ||
+                  `RETURNED IN ${returnStatus} CONDITION${
+                    unitStr ? ` (${unitStr})` : ''
+                  }`
+              ),
+              repairCost: 0,
+              status: returnStatus === 'DAMAGED' ? 'Damaged' : 'Repair',
+              notes: toUpperClean(payload.notes),
+            },
+          ],
+          opts
+        );
+        maintenanceLog = mLog.toObject();
+      }
+
+      // 7. Create Handover history entry
+      const unitIdsText = releasedUnits.map((u) => u.unitId).join(', ');
       const noteParts = [];
+      if (unitIdsText) noteParts.push(`UNITS: ${unitIdsText}`);
       if (qtyToReturn > 1) noteParts.push(`QTY: ${qtyToReturn}`);
       noteParts.push(
-        `ADDED TO STOCK (${toUpperClean(updatedMaster.name)}${
+        `STATUS: ${returnStatus} (${toUpperClean(updatedMaster.name)}${
           createdNewMaster ? ' — NEW ENTRY' : ''
         })`
       );
@@ -869,12 +1170,16 @@ app.post('/api/handovers/return', async (req, res, next) => {
           {
             date: payload.date || getTodayISO(),
             action: 'Return asset',
-            employeeId: toUpperClean(payload.employeeId),
-            employeeName: toUpperClean(payload.employeeName),
-            assetId: toUpperClean(payload.trackedAssetId || updatedMaster.id),
+            employeeId: resolvedEmpId,
+            employeeName: resolvedEmpName,
+            assetId: toUpperClean(
+              payload.trackedAssetId || updatedMaster.assetId || updatedMaster.id
+            ),
             assetName: toUpperClean(
               payload.assetName ||
-                `${payload.categoryLabel || 'ASSET'} — ${payload.model || ''}`
+                `${updatedMaster.name}${
+                  unitIdsText ? ` (${unitIdsText})` : ''
+                }`
             ),
             qty: qtyToReturn,
             conditionNotes: noteParts.join(' · '),
@@ -887,7 +1192,9 @@ app.post('/api/handovers/return', async (req, res, next) => {
         employee: updatedEmployee,
         trackedAsset: updatedTracked,
         masterAsset: updatedMaster,
+        releasedUnits,
         createdNewMaster,
+        maintenanceLog,
         handover: handover.toObject(),
       };
     });
@@ -896,7 +1203,10 @@ app.post('/api/handovers/return', async (req, res, next) => {
   } catch (err) {
     next(err);
   }
-});
+}
+
+app.post('/api/handovers/return', handleAtomicReturn);
+app.post('/api/handover/return', handleAtomicReturn);
 
 // 7. Maintenance Logs CRUD + Atomic Mark Damaged & Resolve
 app.get('/api/maintenance', async (_req, res, next) => {
@@ -1226,20 +1536,42 @@ app.post('/api/maintenance/mark-damaged', async (req, res, next) => {
         }
       }
 
+      let updatedUnit = null;
+      if (payload.unitId) {
+        const unitStatus =
+          String(payload.status || '').toLowerCase() === 'repair'
+            ? 'REPAIR'
+            : 'DAMAGED';
+        updatedUnit = await AssetUnit.findOneAndUpdate(
+          { unitId: toUpperClean(payload.unitId) },
+          {
+            $set: {
+              status: unitStatus,
+              notes: toUpperClean(payload.issue || payload.notes),
+            },
+          },
+          { new: true, ...opts }
+        ).lean();
+      }
+
       const [maintenanceLog] = await MaintenanceLog.create(
         [
           {
             date: payload.date || getTodayISO(),
             employeeId: toUpperClean(payload.employeeId),
             employeeName: toUpperClean(payload.employeeName),
-            assetId: toUpperClean(matchedMaster?.id || payload.employeeId),
+            assetId: toUpperClean(
+              updatedUnit?.assetId || matchedMaster?.id || payload.employeeId
+            ),
             assetName: toUpperClean(
-              `${payload.categoryLabel || 'ASSET'} — ${payload.model || ''}`
+              payload.unitId
+                ? `${payload.categoryLabel || updatedUnit?.assetName || 'ASSET'} (${toUpperClean(payload.unitId)})`
+                : `${payload.categoryLabel || 'ASSET'} — ${payload.model || ''}`
             ),
             source: 'employee-allotment',
             targetKind: payload.kind || '',
             targetCategoryKey: payload.categoryKey || '',
-            targetCustomId: toUpperClean(payload.customId),
+            targetCustomId: toUpperClean(payload.customId || payload.unitId),
             issue: toUpperClean(
               payload.issue ||
                 `${payload.categoryLabel || 'ASSET'} DAMAGED (${
@@ -1259,6 +1591,7 @@ app.post('/api/maintenance/mark-damaged', async (req, res, next) => {
 
       return {
         employee: updatedEmployee,
+        updatedUnit,
         maintenanceLog: maintenanceLog.toObject(),
       };
     });
@@ -1269,7 +1602,7 @@ app.post('/api/maintenance/mark-damaged', async (req, res, next) => {
   }
 });
 
-// 8. Purchases CRUD
+// 8. Purchases CRUD (auto-adds to Master Inventory stock + generates AVAILABLE unique units)
 app.get('/api/purchases', async (_req, res, next) => {
   try {
     const rows = await Purchase.find().sort({ createdAt: -1 }).lean();
@@ -1281,24 +1614,139 @@ app.get('/api/purchases', async (_req, res, next) => {
 
 app.post('/api/purchases', async (req, res, next) => {
   try {
+    await ensureUnitsBackfilledOnce();
     const b = req.body || {};
     const item = toUpperClean(b.item);
     const vendor = toUpperClean(b.vendor);
+    const requestedAssetId = toUpperClean(b.assetId || b.masterAssetId);
     if (!item || !vendor) {
       return res.status(400).json({ error: 'Item and vendor are required' });
     }
-    const quantity = Math.max(1, Number(b.quantity) || 1);
+    const quantity = Math.max(1, parseInt(b.quantity, 10) || 1);
     const unitCost = Math.max(0, Number(b.unitCost) || 0);
-    const created = await Purchase.create({
-      date: b.date || getTodayISO(),
-      item,
-      vendor,
-      quantity,
-      unitCost,
-      total: quantity * unitCost,
-      invoiceNotes: toUpperClean(b.invoiceNotes ?? b.notes),
+    const date = b.date || getTodayISO();
+    const invoiceNotes = toUpperClean(b.invoiceNotes ?? b.notes);
+
+    const result = await runAtomic(async (session) => {
+      const opts = session ? { session } : {};
+
+      // 1. Find or create matching MasterAsset
+      let matchedMaster = null;
+      if (requestedAssetId) {
+        matchedMaster = await MasterAsset.findOne(
+          { $or: [{ id: requestedAssetId }, { assetId: requestedAssetId }] },
+          null,
+          opts
+        ).lean();
+      }
+      if (!matchedMaster) {
+        const allMasters = await MasterAsset.find({}, null, opts).lean();
+        matchedMaster = findMatchingMasterAsset(allMasters, {
+          itemName: item,
+        });
+      }
+
+      let updatedMaster = null;
+      let createdNewMaster = false;
+
+      if (matchedMaster) {
+        const nextStock = (Number(matchedMaster.stock) || 0) + quantity;
+        const nextTotal =
+          (Number(matchedMaster.aOffice) || 0) +
+          (Number(matchedMaster.bOffice) || 0) +
+          (Number(matchedMaster.cOffice) || 0) +
+          (Number(matchedMaster.lansloom) || 0) +
+          (Number(matchedMaster.registeredOffice) || 0) +
+          nextStock;
+        const nextUnitAmount =
+          (Number(matchedMaster.unitAmount) || 0) > 0
+            ? Number(matchedMaster.unitAmount)
+            : unitCost;
+
+        updatedMaster = await MasterAsset.findOneAndUpdate(
+          { id: matchedMaster.id },
+          {
+            $set: {
+              stock: nextStock,
+              total: nextTotal,
+              unitAmount: nextUnitAmount,
+              totalAmount: nextTotal * nextUnitAmount,
+            },
+          },
+          { new: true, ...opts }
+        ).lean();
+      } else {
+        const allMasters = await MasterAsset.find({}, null, opts).lean();
+        const nextCode = suggestNextMasterId(allMasters);
+        const [created] = await MasterAsset.create(
+          [
+            {
+              id: nextCode,
+              assetId: nextCode,
+              name: item,
+              aOffice: 0,
+              bOffice: 0,
+              cOffice: 0,
+              lansloom: 0,
+              registeredOffice: 0,
+              stock: quantity,
+              total: quantity,
+              unitAmount: unitCost,
+              totalAmount: quantity * unitCost,
+            },
+          ],
+          opts
+        );
+        updatedMaster = created.toObject();
+        createdNewMaster = true;
+      }
+
+      // 2. Generate `quantity` brand-new AVAILABLE unique AssetUnit docs
+      const createdUnits = await createAvailableUnitsForMaster(
+        updatedMaster,
+        quantity,
+        {
+          location: 'STOCK',
+          notes: `PURCHASED FROM ${vendor}${invoiceNotes ? ` · ${invoiceNotes}` : ''}`,
+          session,
+        }
+      );
+
+      const unitIdsSummary = createdUnits.map((u) => u.unitId).join(', ');
+      const enrichedNotes = [
+        invoiceNotes,
+        `ADDED TO ${toUpperClean(updatedMaster.assetId || updatedMaster.id)} (${unitIdsSummary})`,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      // 3. Save Purchase record
+      const [purchaseDoc] = await Purchase.create(
+        [
+          {
+            date,
+            item: toUpperClean(updatedMaster.name),
+            vendor,
+            quantity,
+            unitCost,
+            total: quantity * unitCost,
+            invoiceNotes: enrichedNotes,
+          },
+        ],
+        opts
+      );
+
+      const purchaseObj = purchaseDoc.toObject();
+      return {
+        ...purchaseObj,
+        purchase: purchaseObj,
+        masterAsset: updatedMaster,
+        createdUnits,
+        createdNewMaster,
+      };
     });
-    res.status(201).json(created);
+
+    res.status(201).json(result);
   } catch (err) {
     next(err);
   }
@@ -1361,17 +1809,17 @@ app.use((err, _req, res, _next) => {
   });
 });
 
-async function start() {
-  try {
-    await ensureDbConnected();
-  } catch (err) {
-    console.warn(
-      '[Server] Starting without initial DB connection (will retry on requests):',
-      err.message
-    );
-  }
+function start() {
   app.listen(PORT, () => {
     console.log(`[API] AssetDesk server listening on http://localhost:${PORT}`);
+  });
+
+  // Warm MongoDB Atlas connection immediately in the background without blocking port binding
+  ensureDbConnected().catch((err) => {
+    console.warn(
+      '[Server] Initial DB connection failed (will retry on requests):',
+      err.message
+    );
   });
 }
 

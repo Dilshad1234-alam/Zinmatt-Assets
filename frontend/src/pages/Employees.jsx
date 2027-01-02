@@ -96,13 +96,17 @@ function matchesEmployeeFilter(emp, filterId) {
 export default function Employees({
   employees,
   assets,
+  masterAssets = [],
+  assetUnits = [],
   activeFilter: controlledFilter,
   onChangeFilter,
   onUpdateEmployee,
   onDeleteEmployee,
+  onAssignUnit,
   onReturnAllottedItem,
   onMarkItemDamaged,
   onQuickAssignEmployee,
+  onGoToPurchases,
   focusedEmployeeId = null,
   onClearFocusedEmployee,
 }) {
@@ -182,6 +186,14 @@ export default function Employees({
     if (!selectedEmployee) return [];
     return assets.filter((a) => a.assignedTo === selectedEmployee.name);
   }, [assets, selectedEmployee]);
+
+  const selectedEmployeeUnits = useMemo(() => {
+    if (!selectedEmployee) return [];
+    const targetId = toUpperClean(selectedEmployee.id);
+    return assetUnits.filter(
+      (u) => toUpperClean(u.assignedToEmployeeId) === targetId
+    );
+  }, [assetUnits, selectedEmployee]);
 
   const damageNotes = useMemo(
     () =>
@@ -449,10 +461,15 @@ export default function Employees({
       <EmployeeAssetsModal
         employee={selectedEmployee}
         individualAssets={selectedEmployeeIndividualAssets}
+        assignedUnits={selectedEmployeeUnits}
+        masterAssets={masterAssets}
+        allAssetUnits={assetUnits}
         onClose={handleCloseModal}
         onUpdateEmployee={onUpdateEmployee}
+        onAssignUnit={onAssignUnit}
         onReturnAllottedItem={onReturnAllottedItem}
         onMarkItemDamaged={onMarkItemDamaged}
+        onGoToPurchases={onGoToPurchases}
       />
 
       {/* Quick Edit Employee Modal */}

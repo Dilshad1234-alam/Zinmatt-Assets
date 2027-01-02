@@ -8,6 +8,11 @@ import { TrackedAsset } from './models/TrackedAsset.js';
 import { Handover } from './models/Handover.js';
 import { MaintenanceLog } from './models/MaintenanceLog.js';
 import { Purchase } from './models/Purchase.js';
+import { AssetUnit } from './models/AssetUnit.js';
+import {
+  backfillAssetUnits,
+  backfillUnlinkedEmployeeAllotments,
+} from './services/unitService.js';
 import {
   employeeAllotmentsData,
   normalizeEmployee,
@@ -33,8 +38,10 @@ export function mapSeedMasterToDb(item) {
   const stock = norm.stock;
   const total = aOffice + bOffice + cOffice + lansloom + registeredOffice + stock;
   const unitAmount = Math.max(0, Number(norm.unitAmount) || 0);
+  const code = toUpperClean(norm.assetId || norm.id);
   return {
-    id: toUpperClean(norm.id),
+    id: code,
+    assetId: code,
     name: toUpperClean(norm.name),
     aOffice,
     bOffice,
@@ -101,9 +108,25 @@ export async function normalizeExistingUppercase() {
   }
 
   const masterOps = [];
+  let maxMaNum = 0;
   for (const m of masters) {
+    const candidate = toUpperClean(m.assetId || m.id);
+    const match = /^MA-(\d+)$/i.exec(candidate);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (n > maxMaNum) maxMaNum = n;
+    }
+  }
+
+  for (const m of masters) {
+    let resolvedCode = toUpperClean(m.assetId || m.id);
+    if (!resolvedCode) {
+      maxMaNum += 1;
+      resolvedCode = `MA-${String(maxMaNum).padStart(2, '0')}`;
+    }
+
     let targetName = toUpperClean(m.name);
-    if (m.id === 'MA-53' && targetName === 'EARPHONE & HADEPHONE') {
+    if (resolvedCode === 'MA-53' && targetName === 'EARPHONE & HADEPHONE') {
       targetName = 'EARPHONE & HEADPHONE';
     }
     const unitAmount = Math.max(0, Number(m.unitAmount) || 0);
@@ -117,6 +140,8 @@ export async function normalizeExistingUppercase() {
     const totalAmount = total * unitAmount;
 
     if (
+      m.id !== resolvedCode ||
+      m.assetId !== resolvedCode ||
       m.name !== targetName ||
       m.total !== total ||
       m.unitAmount === undefined ||
@@ -127,6 +152,8 @@ export async function normalizeExistingUppercase() {
           filter: { _id: m._id },
           update: {
             $set: {
+              id: resolvedCode,
+              assetId: resolvedCode,
               name: targetName,
               total,
               unitAmount,
@@ -304,12 +331,15 @@ export async function runSeed({ forceOverwrite = false } = {}) {
   ]);
 
   const normalized = await normalizeExistingUppercase();
+  const unitBackfill = await backfillAssetUnits();
+  const unlinkedBackfill = await backfillUnlinkedEmployeeAllotments();
 
-  const [employeesTotal, masterAssetsTotal, trackedAssetsTotal] =
+  const [employeesTotal, masterAssetsTotal, trackedAssetsTotal, assetUnitsTotal] =
     await Promise.all([
       Employee.countDocuments(),
       MasterAsset.countDocuments(),
       TrackedAsset.countDocuments(),
+      AssetUnit.countDocuments(),
     ]);
 
   return {
@@ -317,12 +347,15 @@ export async function runSeed({ forceOverwrite = false } = {}) {
       employees: empRes.upsertedCount || 0,
       masterAssets: masterRes.upsertedCount || 0,
       trackedAssets: trackedRes.upsertedCount || 0,
+      assetUnits: unitBackfill.createdUnits || 0,
+      linkedUnlinkedUnits: unlinkedBackfill.linkedCount || 0,
     },
     normalized,
     totals: {
       employees: employeesTotal,
       masterAssets: masterAssetsTotal,
       trackedAssets: trackedAssetsTotal,
+      assetUnits: assetUnitsTotal,
     },
   };
 }
